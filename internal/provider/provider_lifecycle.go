@@ -259,7 +259,7 @@ func providerRemediationText(category string, backend string) string {
 	case "auth":
 		switch strings.TrimSpace(backend) {
 		case "agy":
-			return "Run Antigravity CLI login (agy) or check the active Antigravity credentials."
+			return "Start Antigravity CLI (agy) interactively to sign in, or check the active Antigravity credentials."
 		case "codex":
 			return "Refresh Codex CLI authentication and rerun the relay."
 		case "claude":
