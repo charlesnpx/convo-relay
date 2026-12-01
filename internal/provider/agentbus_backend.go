@@ -13,9 +13,14 @@ import (
 	"time"
 
 	"github.com/charlesnpx/agentbus/engine"
+	"github.com/charlesnpx/agentbus/engine/adapter/agycli"
 	"github.com/charlesnpx/agentbus/engine/adapter/claudecli"
 	"github.com/charlesnpx/agentbus/engine/adapter/codexcli"
 )
+
+var newEmbeddedAgyEngine = func(options agycli.Options) engine.Backend {
+	return agycli.New(options)
+}
 
 var newEmbeddedCodexEngine = func(options codexcli.Options) engine.Backend {
 	return codexcli.New(options)
@@ -53,6 +58,22 @@ type embeddedBackend struct {
 
 	codexHome      string
 	codexHomeReady bool
+}
+
+func newEmbeddedAgyBackend(sessionRoot string, slotID string, label string, cwd string, config SlotConfig) *embeddedBackend {
+	return newEmbeddedBackend(
+		"agy",
+		sessionRoot,
+		slotID,
+		label,
+		cwd,
+		config,
+		newEmbeddedAgyEngine(agycli.Options{
+			Binary:           "agy",
+			SupportedModels:  nil,
+			SupportedEfforts: nil,
+		}),
+	)
 }
 
 func newEmbeddedCodexBackend(sessionRoot string, slotID string, label string, cwd string, config SlotConfig) *embeddedBackend {
@@ -225,15 +246,59 @@ func (b *embeddedBackend) RestoreState(state SlotState, override SlotConfig) err
 		return fmt.Errorf("cleanup_failed must be a bool")
 	}
 	var err error
-	if b.backendName == "codex" {
+	switch b.backendName {
+	case "codex":
 		err = b.restoreCodexState(state, override)
-	} else {
+	case "agy":
+		err = b.restoreAgyState(state, override)
+	default:
 		err = b.restoreClaudeState(state, override)
 	}
 	if err == nil {
 		b.cleanupFailed = b.cleanupFailed || cleanupFailed
 	}
 	return err
+}
+
+func (b *embeddedBackend) restoreAgyState(state SlotState, override SlotConfig) error {
+	if state == nil {
+		state = map[string]any{}
+	}
+	started, ok := state["started"].(bool)
+	if state["started"] != nil && !ok {
+		return fmt.Errorf("started must be a bool")
+	}
+	sessionID, ok := state["session_id"].(string)
+	if state["session_id"] != nil && !ok {
+		return fmt.Errorf("session_id must be a string")
+	}
+	if started && sessionID == "" {
+		return fmt.Errorf("started agy slots require session_id")
+	}
+	cwd, ok := state["cwd"].(string)
+	if state["cwd"] != nil && !ok {
+		return fmt.Errorf("cwd must be a string")
+	}
+	profileID, ok := state["profile_id"].(string)
+	if state["profile_id"] != nil && !ok {
+		return fmt.Errorf("profile_id must be a string")
+	}
+	model, ok := state["model"].(string)
+	if state["model"] != nil && !ok {
+		return fmt.Errorf("model must be a string")
+	}
+	effort, ok := state["effort"].(string)
+	if state["effort"] != nil && !ok {
+		return fmt.Errorf("effort must be a string")
+	}
+	b.sessionID = sessionID
+	b.started = started || sessionID != ""
+	b.session = nil
+	if cwd != "" {
+		b.cwd = cwd
+	}
+	b.applyStateConfig(profileID, model, effort, override)
+	return nil
 }
 
 func (b *embeddedBackend) restoreCodexState(state SlotState, override SlotConfig) error {

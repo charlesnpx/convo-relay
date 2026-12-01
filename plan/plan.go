@@ -98,6 +98,9 @@ const (
 	// Result invalid.
 	ResultFormatJSON = "json"
 
+	// ActorBackendAgy selects the Antigravity CLI provider backend; an
+	// unsupported backend string makes Actor invalid.
+	ActorBackendAgy = "agy"
 	// ActorBackendClaude selects the Claude provider backend; an unsupported
 	// backend string makes Actor invalid.
 	ActorBackendClaude = "claude"
@@ -511,7 +514,7 @@ func Validate(value Plan) error {
 		}
 		actorIDs[actor.ID] = false
 		switch actor.Backend {
-		case ActorBackendClaude, ActorBackendCodex, ActorBackendGemini:
+		case ActorBackendAgy, ActorBackendClaude, ActorBackendCodex, ActorBackendGemini:
 			if actor.ChildRecipeID != "" || actor.ChildTurns != 0 {
 				return fmt.Errorf("provider actor %q must not declare a child step", actor.ID)
 			}

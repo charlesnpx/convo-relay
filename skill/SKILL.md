@@ -1,10 +1,10 @@
 ---
 name: relay
-description: "Launch a relay dialogue between backend slots such as Codex CLI, Claude Code, Gemini CLI, or same-backend pairings using the convo-relay tool."
+description: "Launch a relay dialogue between backend slots such as Codex CLI, Claude Code, Antigravity CLI (agy), Gemini CLI, or same-backend pairings using the convo-relay tool."
 argument-hint: "<request — e.g. 'audit this', 'pressure-test the approach', 'help me think through this'>"
 ---
 
-You are initiating a structured dialogue between two backend slots using `convo-relay`. The usual pairing is Codex CLI plus Claude Code, but the tool can also run reversed ordering, Gemini pairings, same-backend pairings, or single-value shorthand like `--agents claude`, `--agents codex`, and `--agents gemini` when that is the right fit.
+You are initiating a structured dialogue between two backend slots using `convo-relay`. The usual pairing is Codex CLI plus Claude Code, but the tool can also run reversed ordering, Antigravity (`agy`) or Gemini pairings, same-backend pairings, or single-value shorthand like `--agents claude`, `--agents codex`, `--agents agy`, and `--agents gemini` when that is the right fit.
 
 Your job is to translate the current conversation context and the user's request into a well-formed `convo-relay run` invocation — not to be a blind passthrough for CLI flags. Still, when the user explicitly provides a valid backend preference, recipe name, or round cap, treat it as operator intent and preserve it unless it conflicts with the task.
 
@@ -42,7 +42,7 @@ Most requests will be adversarial or steelman. Default to **adversarial** when u
 
 **Rounds**: Default to auto-stop mode. The relay stops when the facilitator's ledger has no contested items and at least one settled or withdrawn item after both participants have replied, or when the completion-marker string `[[CONVO-RELAY: COMPLETE]]` occurs in both participants' latest turns. Participants are instructed to emit it as a standalone line; detection checks for the marker string in each turn. An empty-ledger stall can also stop with `stop_reason: stalled_no_ledger_signal`. Use `--max-rounds` to change the safety cap. `--quick` sets three participant turns for `run` or three additional participant turns for `resume`. Use `--rounds N` only when the user explicitly wants a fixed turn budget.
 
-**Agent pairing**: Default to `--agents codex,claude`. Consider `--agents claude,codex` if you want the opening turn to come from a different perspective than what's been discussed. Use `codex,gemini`, same-backend pairs, or single-value shorthand when that comparison fits the request. Mixed pairs default to a Codex facilitator. `--agents claude`, `--agents codex`, or `--agents gemini` means two slots plus a facilitator on that backend. The CLI flag remains `--agents`; approval previews use `Recipes/slots` because each slot value may be a direct backend profile or builtin backend shorthand.
+**Agent pairing**: Default to `--agents codex,claude`. Consider `--agents claude,codex` if you want the opening turn to come from a different perspective than what's been discussed. Use `agy,claude`, `codex,agy`, `codex,gemini`, same-backend pairs, or single-value shorthand when that comparison fits the request. Mixed pairs default to a Codex facilitator. `--agents claude`, `--agents codex`, `--agents agy`, or `--agents gemini` means two slots plus a facilitator on that backend. The CLI flag remains `--agents`; approval previews use `Recipes/slots` because each slot value may be a direct backend profile or builtin backend shorthand.
 
 **Slot overrides**: The first backend is agent A (`slot_0`) and the second is agent B (`slot_1`). Only add `--model-a`, `--effort-a`, `--model-b`, or `--effort-b` when the user has asked for specific models or effort levels, or there is a clear reason to bias one slot.
 

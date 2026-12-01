@@ -2,7 +2,7 @@
 
 Orchestrate live dialogues between AI coding backends such as **OpenAI Codex CLI**, **Claude Code**, and **Gemini CLI**.
 
-Give it a task like "review this auth module for vulnerabilities", "debate monorepo vs polyrepo", or "collaboratively write integration tests", and it runs a structured back-and-forth conversation between two backend slots. Every debater turn is saved, and a separate facilitator tracks what is settled, contested, and withdrawn. The common case is `codex,claude`, but the relay also supports reversed ordering, mixed pairs such as `codex,gemini`, same-backend pairs such as `claude,claude` or `codex,codex`, and single-value shorthand like `--agents claude`, `--agents codex`, or `--agents gemini`.
+Give it a task like "review this auth module for vulnerabilities", "debate monorepo vs polyrepo", or "collaboratively write integration tests", and it runs a structured back-and-forth conversation between two backend slots. Every debater turn is saved, and a separate facilitator tracks what is settled, contested, and withdrawn. The common case is `codex,claude`, but the relay also supports reversed ordering, mixed pairs such as `codex,gemini` or `agy,claude`, same-backend pairs such as `claude,claude`, `codex,codex`, or `agy,agy`, and single-value shorthand like `--agents claude`, `--agents codex`, `--agents agy`, or `--agents gemini`.
 
 ## Depends on / Depended on by
 
@@ -29,7 +29,7 @@ The elegant way to create this is of course to implement your own agentic loop w
 
 1. Creates an isolated session directory under `~/.codex-claude/sessions/`
 2. Initializes a git repo in that directory so Codex always has a valid repository
-3. Runs alternating turns across two backend slots. Codex and Claude Code use embedded agentbus v0.18.0 engine adapters: Codex via `codex app-server` JSON-RPC and Claude via its stream-json CLI transport; Gemini remains `gemini --output-format json`
+3. Runs alternating turns across two backend slots. Codex, Claude Code, and Antigravity (`agy`) use embedded agentbus v0.19.0 engine adapters: Codex via `codex app-server` JSON-RPC, Claude via its stream-json CLI transport, and Antigravity via `agy acp` JSON-RPC; Gemini remains `gemini --output-format json`
 4. Uses symmetric framing driven by `--mode`: `cooperative`, `adversarial`, or `steelman`
 5. Runs a lightweight facilitator after every turn to maintain a ledger of settled, contested, and withdrawn points
 6. Persists the original launch directory so resume and clean keep using the same project context
@@ -50,7 +50,7 @@ cd convo-relay
 make install
 ```
 
-Requires Go 1.23+ to build. `make install` writes the binary to `~/.local/bin/convo-relay` and bundled assets to `~/.local/share/convo-relay/`. Override `PREFIX`, `BINDIR`, or `DATADIR` if you use a different install prefix. For a private repo, choose the SSH or HTTPS form that matches how `git clone` already works on your machine. Any backend you use must be on your PATH. Mixed pairs and explicit two-value configurations default to a Codex facilitator using `gpt-5.5` with fallback models. The single-value shorthand `--agents claude`, `--agents codex`, or `--agents gemini` uses that backend for both slots and the facilitator.
+Requires Go 1.23+ to build. `make install` writes the binary to `~/.local/bin/convo-relay` and bundled assets to `~/.local/share/convo-relay/`. Override `PREFIX`, `BINDIR`, or `DATADIR` if you use a different install prefix. For a private repo, choose the SSH or HTTPS form that matches how `git clone` already works on your machine. Any backend you use must be on your PATH. Mixed pairs and explicit two-value configurations default to a Codex facilitator using `gpt-5.5` with fallback models. The single-value shorthand `--agents claude`, `--agents codex`, `--agents agy`, or `--agents gemini` uses that backend for both slots and the facilitator.
 
 The Go binary is the only relay CLI. Python is not used for relay orchestration.
 
@@ -604,7 +604,7 @@ that file and summarize what each agent found.
 | `--max-rounds N` | run | Safety cap for auto-stop mode (default: 50) |
 | `--timeout N`, `--patience N` | run | Per-turn timeout in seconds (default: 600) |
 | `--mode {cooperative,adversarial,steelman}` | run | Conversation mode |
-| `--agents AGENT[,AGENT]` | run | One backend for shorthand (`claude`, `codex`, or `gemini`), or an explicit backend pair (default: `codex,claude`) |
+| `--agents AGENT[,AGENT]` | run | One backend for shorthand (`agy`, `claude`, `codex`, or `gemini`), or an explicit backend pair (default: `codex,claude`) |
 | `--model-a MODEL`, `--model-b MODEL` | run | Model for slot A / slot B |
 | `--effort-a EFFORT`, `--effort-b EFFORT` | run | Effort for slot A / slot B |
 | `--quick` | run, resume | Force 3 participant turns for `run` or 3 additional participant turns for `resume` |

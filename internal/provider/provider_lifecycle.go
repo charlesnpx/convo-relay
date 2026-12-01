@@ -115,6 +115,7 @@ var nonRetryableProviderErrorHints = []string{
 
 var authProviderErrorPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`\bauthentication error\b`),
+	regexp.MustCompile(`\bauthentication required\b`),
 	regexp.MustCompile(`\bunauthorized\b`),
 	regexp.MustCompile(`\bforbidden\b`),
 	regexp.MustCompile(`\binvalid api key\b`),
@@ -257,6 +258,8 @@ func providerRemediationText(category string, backend string) string {
 	switch category {
 	case "auth":
 		switch strings.TrimSpace(backend) {
+		case "agy":
+			return "Start Antigravity CLI (agy) interactively to sign in, or check the active Antigravity credentials."
 		case "codex":
 			return "Refresh Codex CLI authentication and rerun the relay."
 		case "claude":

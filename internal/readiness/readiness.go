@@ -40,7 +40,7 @@ const (
 	probeWaitDelay      = 250 * time.Millisecond
 )
 
-var registeredBackends = []string{"claude", "codex", "gemini"}
+var registeredBackends = []string{"agy", "claude", "codex", "gemini"}
 
 type Record struct {
 	Backend              string      `json:"backend"`
@@ -250,6 +250,8 @@ func normalizeBackends(backends []string) ([]string, error) {
 
 func backendSpecification(name string) backendSpec {
 	switch name {
+	case "agy":
+		return backendSpec{name: name, versionArgs: []string{"--version"}}
 	case "codex":
 		return backendSpec{name: name, versionArgs: []string{"--version"}, authArgs: []string{"login", "status"}, parseAuth: parseCodexAuth}
 	case "claude":
