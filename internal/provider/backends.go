@@ -67,6 +67,7 @@ type processResult struct {
 }
 
 var backendLabels = map[string]string{
+	"agy":    "Antigravity",
 	"claude": "Claude Code",
 	"codex":  "Codex",
 	"gemini": "Gemini",
@@ -91,6 +92,8 @@ func newBackend(backendName string, sessionRoot string, slotID string, label str
 		label = backendLabel(backendName)
 	}
 	switch backendName {
+	case "agy":
+		return newEmbeddedAgyBackend(sessionRoot, slotID, label, cwd, config), nil
 	case "claude":
 		return newEmbeddedClaudeBackend(sessionRoot, slotID, label, cwd, config), nil
 	case "codex":
@@ -121,7 +124,7 @@ func FacilitatorBackendAllowed(name string) bool {
 
 func facilitatorBackendAllowed(name string) bool {
 	switch strings.TrimSpace(name) {
-	case "claude", "codex", "gemini":
+	case "agy", "claude", "codex", "gemini":
 		return true
 	default:
 		return false

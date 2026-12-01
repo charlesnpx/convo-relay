@@ -61,8 +61,8 @@ func TestInstallerPlanJSONWithoutGoOnPath(t *testing.T) {
 	if len(result.Setup) != 1 || result.Setup[0].Kind != "executable" || result.Setup[0].Executable != "go" {
 		t.Fatalf("setup = %+v", result.Setup)
 	}
-	if len(result.Targets) != 3 {
-		t.Fatalf("targets = %+v, want tools, claude, and codex", result.Targets)
+	if len(result.Targets) != 4 {
+		t.Fatalf("targets = %+v, want tools, claude, codex, and agy", result.Targets)
 	}
 
 	canonicalRoot := evalInstallerPath(t, home)
@@ -118,6 +118,67 @@ func TestInstallerInstallAndUninstallStagedAll(t *testing.T) {
 				t.Fatalf("installed path %q remains after uninstall: %v", file.Path, err)
 			}
 		}
+	}
+}
+
+func TestInstallerTargetAgyStagesValidAgySkills(t *testing.T) {
+	root := installerRepoRoot(t)
+	stage := t.TempDir()
+	canonicalStage := evalInstallerPath(t, stage)
+
+	installCmd := installerCommand(t, root, "--install", "--target", "agy", "--json", "--install-root", stage)
+	installCmd.Env = installerCommandEnv(t, map[string]string{
+		"PATH": "/usr/bin:/bin",
+	})
+	stdout, stderr, err := runInstallerCommand(installCmd)
+	if err != nil {
+		t.Fatalf("agy install failed: %v stderr=%s stdout=%s", err, stderr, stdout)
+	}
+
+	result := decodeRelayInstallerResult(t, stdout)
+	want := map[string][]string{"agy": relayInstallerPaths(canonicalStage)["agy"]}
+	assertRelayInstallerPaths(t, result, want, true)
+	for _, file := range result.Targets["agy"].Files {
+		raw, err := os.ReadFile(file.Path)
+		if err != nil {
+			t.Fatalf("read installed agy skill %s: %v", file.Path, err)
+		}
+		assertAgySkillFrontmatter(t, file.Path, string(raw), filepath.Base(filepath.Dir(file.Path)))
+	}
+}
+
+func assertAgySkillFrontmatter(t *testing.T, path, content, wantDirName string) {
+	t.Helper()
+	if !strings.HasPrefix(content, "---\n") {
+		t.Fatalf("%s missing YAML frontmatter", path)
+	}
+	rest := content[len("---\n"):]
+	end := strings.Index(rest, "\n---\n")
+	if end < 0 {
+		t.Fatalf("%s has unterminated YAML frontmatter", path)
+	}
+	keys := map[string]string{}
+	for _, line := range strings.Split(rest[:end], "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		key, val, ok := strings.Cut(trimmed, ":")
+		if !ok {
+			t.Fatalf("%s malformed frontmatter line %q", path, line)
+		}
+		key = strings.TrimSpace(key)
+		val = strings.Trim(strings.TrimSpace(val), `"'`)
+		if key != "name" && key != "description" {
+			t.Fatalf("%s frontmatter has unsupported agy key %q", path, key)
+		}
+		keys[key] = val
+	}
+	if keys["name"] != wantDirName {
+		t.Fatalf("%s frontmatter name = %q, want %q", path, keys["name"], wantDirName)
+	}
+	if keys["description"] == "" {
+		t.Fatalf("%s frontmatter description is empty", path)
 	}
 }
 
@@ -207,6 +268,8 @@ func relayInstallerPaths(root string) map[string][]string {
 			filepath.Join(shareRoot, "steer", "SKILL.md"),
 			filepath.Join(shareRoot, "codex", "SKILL.md"),
 			filepath.Join(shareRoot, "codex", "steer", "SKILL.md"),
+			filepath.Join(shareRoot, "agy", "SKILL.md"),
+			filepath.Join(shareRoot, "agy", "steer", "SKILL.md"),
 		},
 		"claude": {
 			filepath.Join(root, ".claude", "skills", "relay", "SKILL.md"),
@@ -215,6 +278,10 @@ func relayInstallerPaths(root string) map[string][]string {
 		"codex": {
 			filepath.Join(root, ".codex", "skills", "relay", "SKILL.md"),
 			filepath.Join(root, ".codex", "skills", "relay:steer", "SKILL.md"),
+		},
+		"agy": {
+			filepath.Join(root, ".gemini", "config", "skills", "relay", "SKILL.md"),
+			filepath.Join(root, ".gemini", "config", "skills", "relay-steer", "SKILL.md"),
 		},
 	}
 }

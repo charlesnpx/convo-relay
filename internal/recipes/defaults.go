@@ -1,6 +1,7 @@
 package recipes
 
 var backendRegistry = map[string]bool{
+	"agy":    true,
 	"claude": true,
 	"codex":  true,
 	"gemini": true,

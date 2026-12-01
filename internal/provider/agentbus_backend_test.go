@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/charlesnpx/agentbus/engine"
+	"github.com/charlesnpx/agentbus/engine/adapter/agycli"
 	"github.com/charlesnpx/agentbus/engine/adapter/codexcli"
 )
 
@@ -469,8 +470,89 @@ func TestEmbeddedBackendReusesSuccessfulSessionAndForwardsTurnInput(t *testing.T
 	}
 }
 
+func TestEmbeddedAgyStateRoundTripAndLiveSession(t *testing.T) {
+	engineBackend := &fakeEmbeddedEngineBackend{name: "agy"}
+	originalFactory := newEmbeddedAgyEngine
+	var captured agycli.Options
+	newEmbeddedAgyEngine = func(options agycli.Options) engine.Backend {
+		captured = options
+		return engineBackend
+	}
+	t.Cleanup(func() {
+		newEmbeddedAgyEngine = originalFactory
+	})
+
+	root := t.TempDir()
+	backend := newEmbeddedAgyBackend(root, "slot_0", "Antigravity", "/initial", SlotConfig{Model: "gemini-4-carbon", Effort: "low"})
+	if captured.Binary != "agy" {
+		t.Fatalf("binary = %q, want agy", captured.Binary)
+	}
+	initial := backend.SessionState()
+	wantInitial := map[string]any{
+		"session_id": "",
+		"started":    false,
+		"cwd":        "/initial",
+		"profile_id": nil,
+		"model":      "gemini-4-carbon",
+		"effort":     "low",
+	}
+	if !reflect.DeepEqual(initial, wantInitial) {
+		t.Fatalf("initial state = %#v, want %#v", initial, wantInitial)
+	}
+	if err := backend.RestoreState(initial, SlotConfig{}); err != nil {
+		t.Fatalf("round-trip initial state: %v", err)
+	}
+	if err := backend.RestoreState(map[string]any{"started": true}, SlotConfig{}); err == nil || err.Error() != "started agy slots require session_id" {
+		t.Fatalf("missing session error = %v", err)
+	}
+	if err := backend.RestoreState(map[string]any{"session_id": 7}, SlotConfig{}); err == nil || err.Error() != "session_id must be a string" {
+		t.Fatalf("invalid session_id error = %v", err)
+	}
+
+	session := &fakeEmbeddedSession{
+		id: "agy-session-1",
+		events: []engine.Event{
+			{Type: engine.EventResultMessage, Text: "ok"},
+			{Type: engine.EventTurnFinal, TurnFinal: &engine.TurnFinalObservation{BackendSessionID: "agy-session-1", ReturnCodeKnown: true}},
+		},
+	}
+	engineBackend.startSession = session
+	resumedSession := &fakeEmbeddedSession{
+		id: "agy-session-1",
+		events: []engine.Event{
+			{Type: engine.EventResultMessage, Text: "continued"},
+			{Type: engine.EventTurnFinal, TurnFinal: &engine.TurnFinalObservation{BackendSessionID: "agy-session-1", ReturnCodeKnown: true}},
+		},
+	}
+	engineBackend.resumeSession = resumedSession
+
+	if _, err := backend.RunTurn(context.Background(), "first", TurnOptions{TimeoutSeconds: 10}); err != nil {
+		t.Fatalf("first turn: %v", err)
+	}
+	if len(engineBackend.startOptions) != 1 || len(engineBackend.startOptions[0].EnvOverlay) != 0 {
+		t.Fatalf("start options = %#v, want 1 start with empty EnvOverlay", engineBackend.startOptions)
+	}
+	if got := backend.SessionState()["session_id"]; got != "agy-session-1" {
+		t.Fatalf("session_id = %#v, want agy-session-1", got)
+	}
+	if err := backend.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v, want nil", err)
+	}
+
+	restored := newEmbeddedAgyBackend(root, "slot_0", "Antigravity", "/initial", SlotConfig{})
+	if err := restored.RestoreState(backend.SessionState(), SlotConfig{}); err != nil {
+		t.Fatalf("restore confirmed agy state: %v", err)
+	}
+	if _, err := restored.RunTurn(context.Background(), "second", TurnOptions{TimeoutSeconds: 10}); err != nil {
+		t.Fatalf("resumed turn: %v", err)
+	}
+	if len(engineBackend.resumeCalls) != 1 || engineBackend.resumeCalls[0].id != "agy-session-1" {
+		t.Fatalf("resume calls = %#v, want agy-session-1", engineBackend.resumeCalls)
+	}
+}
+
 func TestEmbeddedBackendBlocksAfterCleanupFailure(t *testing.T) {
-	for _, name := range []string{"codex", "claude"} {
+	for _, name := range []string{"agy", "codex", "claude"} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
 			session := &fakeEmbeddedSession{id: "confirmed-session", events: []engine.Event{

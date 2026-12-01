@@ -8,13 +8,15 @@ relay runtime.
 Codex runs through the embedded agentbus adapter over `codex app-server` and
 retains the provider-confirmed thread id. Claude runs through the embedded
 agentbus stream-json adapter and retains the provider-confirmed session id.
-Gemini runs `gemini --output-format json` and accepts its documented response
-shapes plus recoverable text output. Each engine attempt owns one provider turn.
+Antigravity (`agy`) runs through the embedded agentbus ACP adapter over
+`agy acp` and retains the provider-confirmed session id. Gemini runs
+`gemini --output-format json` and accepts its documented response shapes plus
+recoverable text output. Each engine attempt owns one provider turn.
 
-An errored or stalled Codex or Claude live session is discarded before the
-next attempt. The next attempt resumes from the provider-confirmed id when one
-exists. Relay readiness checks happen before normal run and resume; the engine
-does not rely on provider preflight hooks.
+An errored or stalled Codex, Claude, or Antigravity live session is discarded
+before the next attempt. The next attempt resumes from the provider-confirmed
+id when one exists. Relay readiness checks happen before normal run and resume;
+the engine does not rely on provider preflight hooks.
 
 Providers are trusted same-user processes. Their slot-specific homes and
 workspaces organize state; they are not a security boundary and do not isolate
@@ -62,7 +64,8 @@ recorded blob; the source path is not part of the provider lifecycle.
 ## Test boundary
 
 The provider suite uses embedded-adapter protocol fakes and temporary fake
-provider executables. It covers provider mapping for Codex, Claude, and
-Gemini; retry classification and exhaustion; authentication short-circuiting;
-watchdog behavior; and partial-output recovery. Live credentials and live
-network calls are outside the automated test boundary.
+provider executables. It covers provider mapping for Codex, Claude,
+Antigravity (`agy`), and Gemini; retry classification and exhaustion;
+authentication short-circuiting; watchdog behavior; and partial-output
+recovery. Live credentials and live network calls are outside the automated
+test boundary.

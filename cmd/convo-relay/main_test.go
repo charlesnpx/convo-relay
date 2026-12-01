@@ -241,6 +241,11 @@ func TestDoctorJSONRetainsBackendReadinessByDefault(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "backends.log")
 	t.Setenv("BACKENDS_TEST_LOG", logPath)
+	writeBackendProbeExecutable(t, dir, "agy", `
+case "$*" in
+  "--version") printf '1.5.21\n' ;;
+  *) printf 'unexpected:%s\n' "$*" >&2; exit 90 ;;
+esac`)
 	writeBackendProbeExecutable(t, dir, "claude", `
 case "$*" in
   "--version") printf 'claude 1.0\n' ;;
@@ -272,10 +277,10 @@ esac`)
 		t.Fatalf("doctor backend report metadata = %#v", doctor["backends"])
 	}
 	backends, ok := report["backends"].([]any)
-	if !ok || len(backends) != 3 {
+	if !ok || len(backends) != 4 {
 		t.Fatalf("backend records = %#v", report["backends"])
 	}
-	for _, raw := range backends[:3] {
+	for _, raw := range backends[:4] {
 		record := raw.(map[string]any)
 		if record["status"] != "installed_auth_unknown" || record["authentication_status"] != "unknown" {
 			t.Fatalf("default backend record = %#v", record)
@@ -285,14 +290,14 @@ esac`)
 			t.Fatalf("default authentication probe = %#v", auth)
 		}
 	}
-	assertBackendProbeLog(t, logPath, []string{"claude:--version", "codex:--version", "gemini:--version"})
+	assertBackendProbeLog(t, logPath, []string{"agy:--version", "claude:--version", "codex:--version", "gemini:--version"})
 }
 
 func TestVersionJSONReportsFlatFormatsWithoutProviderProbes(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "provider.log")
 	t.Setenv("BACKENDS_TEST_LOG", logPath)
-	for _, backend := range []string{"claude", "codex", "gemini"} {
+	for _, backend := range []string{"agy", "claude", "codex", "gemini"} {
 		writeBackendProbeExecutable(t, dir, backend, "exit 99")
 	}
 	t.Setenv("PATH", dir)
@@ -517,6 +522,11 @@ func TestDoctorProbeAuthHumanOutput(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "backends.log")
 	t.Setenv("BACKENDS_TEST_LOG", logPath)
+	writeBackendProbeExecutable(t, dir, "agy", `
+case "$*" in
+  "--version") printf '1.5.21\n' ;;
+  *) exit 90 ;;
+esac`)
 	writeBackendProbeExecutable(t, dir, "claude", `
 case "$*" in
   "--version") printf 'claude 1.0\n' ;;
@@ -539,12 +549,13 @@ esac`)
 	output := captureStdout(t, func() {
 		runDoctor([]string{"--probe-auth"})
 	})
-	for _, expected := range []string{"Health:", "Backend readiness:", "claude  ready", "codex   auth_failed", "gemini  unsupported_probe", "auth=unauthenticated", "auth=unsupported"} {
+	for _, expected := range []string{"Health:", "Backend readiness:", "agy     unsupported_probe", "claude  ready", "codex   auth_failed", "gemini  unsupported_probe", "auth=unauthenticated", "auth=unsupported"} {
 		if !strings.Contains(output, expected) {
 			t.Fatalf("human backend output missing %q:\n%s", expected, output)
 		}
 	}
 	assertBackendProbeLog(t, logPath, []string{
+		"agy:--version",
 		"claude:--version",
 		"claude:auth status --json",
 		"codex:--version",

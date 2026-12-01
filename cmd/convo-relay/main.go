@@ -677,7 +677,7 @@ func runRelay(args []string) {
 	investigationMode := flags.String("investigation", "auto", "Investigation mode: auto, normal, or context_only")
 	settingsPath := flags.String("settings", "", "Optional settings.toml path")
 	launchCWD := flags.String("launch-cwd", "", "Working directory for backend subprocesses; defaults to the current directory")
-	facilitatorBackend := flags.String("facilitator-backend", "", "Facilitator backend: codex, claude, or gemini")
+	facilitatorBackend := flags.String("facilitator-backend", "", "Facilitator backend: codex, claude, agy, or gemini")
 	facilitatorModel := flags.String("facilitator-model", "", "Facilitator model override")
 	facilitatorEffort := flags.String("facilitator-effort", "", "Facilitator effort override")
 	taskPlanPath := flags.String("task-plan", "", "Attach a launch task plan from a JSON or text file")

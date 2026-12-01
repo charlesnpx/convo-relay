@@ -39,7 +39,7 @@ while [[ $# -gt 0 ]]; do
 			shift
 			;;
 		--target)
-			[[ $# -ge 2 ]] || die "--target requires claude, codex, tools, or all"
+			[[ $# -ge 2 ]] || die "--target requires claude, codex, agy, tools, or all"
 			TARGET="$2"
 			shift 2
 			;;
@@ -65,7 +65,7 @@ if [[ -z "$OPERATION" ]]; then
 fi
 
 case "$TARGET" in
-	all | codex | claude | tools)
+	all | codex | claude | agy | tools)
 		;;
 	*)
 		die "unsupported target: $TARGET"
@@ -123,6 +123,8 @@ tool_paths=(
 	"$share_root/skill/steer/SKILL.md"
 	"$share_root/skill/codex/SKILL.md"
 	"$share_root/skill/codex/steer/SKILL.md"
+	"$share_root/skill/agy/SKILL.md"
+	"$share_root/skill/agy/steer/SKILL.md"
 )
 claude_paths=(
 	"$ROOT/.claude/skills/relay/SKILL.md"
@@ -132,15 +134,21 @@ codex_paths=(
 	"$ROOT/.codex/skills/relay/SKILL.md"
 	"$ROOT/.codex/skills/relay:steer/SKILL.md"
 )
+agy_paths=(
+	"$ROOT/.gemini/config/skills/relay/SKILL.md"
+	"$ROOT/.gemini/config/skills/relay-steer/SKILL.md"
+)
 
 include_tools="false"
 include_codex="false"
 include_claude="false"
+include_agy="false"
 case "$TARGET" in
 	all)
 		include_tools="true"
 		include_codex="true"
 		include_claude="true"
+		include_agy="true"
 		;;
 	tools)
 		include_tools="true"
@@ -150,6 +158,9 @@ case "$TARGET" in
 		;;
 	claude)
 		include_claude="true"
+		;;
+	agy)
+		include_agy="true"
 		;;
 esac
 
@@ -198,6 +209,8 @@ install_target_files() {
 		install_skill_file "$repo_root/skill/steer/SKILL.md" "${tool_paths[2]}" 0644
 		install_skill_file "$repo_root/skill/codex/SKILL.md" "${tool_paths[3]}" 0644
 		install_skill_file "$repo_root/skill/codex/steer/SKILL.md" "${tool_paths[4]}" 0644
+		install_skill_file "$repo_root/skill/agy/SKILL.md" "${tool_paths[5]}" 0644
+		install_skill_file "$repo_root/skill/agy/steer/SKILL.md" "${tool_paths[6]}" 0644
 	fi
 	if [[ "$include_codex" == "true" ]]; then
 		install_skill_file "$repo_root/skill/codex/SKILL.md" "${codex_paths[0]}" 0644
@@ -206,6 +219,10 @@ install_target_files() {
 	if [[ "$include_claude" == "true" ]]; then
 		install_skill_file "$repo_root/skill/SKILL.md" "${claude_paths[0]}" 0644
 		install_skill_file "$repo_root/skill/steer/SKILL.md" "${claude_paths[1]}" 0644
+	fi
+	if [[ "$include_agy" == "true" ]]; then
+		install_skill_file "$repo_root/skill/agy/SKILL.md" "${agy_paths[0]}" 0644
+		install_skill_file "$repo_root/skill/agy/steer/SKILL.md" "${agy_paths[1]}" 0644
 	fi
 }
 
@@ -218,6 +235,9 @@ uninstall_target_files() {
 	fi
 	if [[ "$include_claude" == "true" ]]; then
 		rm -f "${claude_paths[@]}"
+	fi
+	if [[ "$include_agy" == "true" ]]; then
+		rm -f "${agy_paths[@]}"
 	fi
 }
 
@@ -276,6 +296,11 @@ if [[ "$include_claude" == "true" ]]; then
 	if [[ "$first_target" != "true" ]]; then printf ','; fi
 	first_target="false"
 	emit_target "claude" "${claude_paths[@]}"
+fi
+if [[ "$include_agy" == "true" ]]; then
+	if [[ "$first_target" != "true" ]]; then printf ','; fi
+	first_target="false"
+	emit_target "agy" "${agy_paths[@]}"
 fi
 
 printf '},"warnings":[]}\n'
