@@ -4,6 +4,7 @@ set -euo pipefail
 NAME="convo-relay"
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 VERSION="${CONVO_RELAY_VERSION:-$(git -C "$repo_root" describe --tags --exact-match 2>/dev/null || true)}"
+VERSION="${VERSION#v}"
 VERSION="${VERSION:-dev}"
 
 OPERATION=""

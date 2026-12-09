@@ -705,27 +705,52 @@ func TestEmbeddedTurnWithoutFinalReturnsBackendError(t *testing.T) {
 }
 
 func TestEmbeddedTurnRecordsProcessGroupFromOnProcessStart(t *testing.T) {
-	session := &fakeEmbeddedSession{
-		onTurn: func(_ context.Context, input engine.TurnInput) (<-chan engine.Event, error) {
-			if input.OnProcessStart == nil {
-				t.Fatal("OnProcessStart callback was not wired")
-			}
-			input.OnProcessStart(engine.ProcessRef{PID: 7777, PGID: 7777}, 7777)
-			events := make(chan engine.Event, 2)
-			events <- engine.Event{Type: engine.EventResultMessage, Text: "done"}
-			events <- engine.Event{Type: engine.EventTurnFinal, TurnFinal: &engine.TurnFinalObservation{CleanupFailed: true}}
-			close(events)
-			return events, nil
-		},
-	}
-	var callbackPGID int
-	result, final, err := runEmbeddedTurnWithProcessGroup(context.Background(), session, "codex", "Codex", "prompt", 0, 0, 0, func(pgid int) {
-		callbackPGID = pgid
+	t.Run("uses ref.PGID rather than child PID argument", func(t *testing.T) {
+		session := &fakeEmbeddedSession{
+			onTurn: func(_ context.Context, input engine.TurnInput) (<-chan engine.Event, error) {
+				if input.OnProcessStart == nil {
+					t.Fatal("OnProcessStart callback was not wired")
+				}
+				input.OnProcessStart(engine.ProcessRef{PID: 7777, PGID: 8888}, 7777)
+				events := make(chan engine.Event, 2)
+				events <- engine.Event{Type: engine.EventResultMessage, Text: "done"}
+				events <- engine.Event{Type: engine.EventTurnFinal, TurnFinal: &engine.TurnFinalObservation{CleanupFailed: true}}
+				close(events)
+				return events, nil
+			},
+		}
+		var callbackPGID int
+		result, final, err := runEmbeddedTurnWithProcessGroup(context.Background(), session, "codex", "Codex", "prompt", 0, 0, 0, func(pgid int) {
+			callbackPGID = pgid
+		})
+		if err != nil {
+			t.Fatalf("run turn: %v", err)
+		}
+		if callbackPGID != 8888 || result.ProcessGroupID != 8888 || final == nil || !final.CleanupFailed {
+			t.Fatalf("pgid callback=%d result=%d final=%#v", callbackPGID, result.ProcessGroupID, final)
+		}
 	})
-	if err != nil {
-		t.Fatalf("run turn: %v", err)
-	}
-	if callbackPGID != 7777 || result.ProcessGroupID != 7777 || final == nil || !final.CleanupFailed {
-		t.Fatalf("pgid callback=%d result=%d final=%#v", callbackPGID, result.ProcessGroupID, final)
-	}
+
+	t.Run("records 0 when ref.PGID is unknown even if child PID is non-zero", func(t *testing.T) {
+		session := &fakeEmbeddedSession{
+			onTurn: func(_ context.Context, input engine.TurnInput) (<-chan engine.Event, error) {
+				input.OnProcessStart(engine.ProcessRef{PID: 7777, PGID: 0}, 7777)
+				events := make(chan engine.Event, 2)
+				events <- engine.Event{Type: engine.EventResultMessage, Text: "done"}
+				events <- engine.Event{Type: engine.EventTurnFinal, TurnFinal: &engine.TurnFinalObservation{CleanupFailed: true}}
+				close(events)
+				return events, nil
+			},
+		}
+		callbackCalled := false
+		result, _, err := runEmbeddedTurnWithProcessGroup(context.Background(), session, "codex", "Codex", "prompt", 0, 0, 0, func(int) {
+			callbackCalled = true
+		})
+		if err != nil {
+			t.Fatalf("run turn: %v", err)
+		}
+		if callbackCalled || result.ProcessGroupID != 0 {
+			t.Fatalf("unknown pgid callbackCalled=%t result.ProcessGroupID=%d, want false/0", callbackCalled, result.ProcessGroupID)
+		}
+	})
 }

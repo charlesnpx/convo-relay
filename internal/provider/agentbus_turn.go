@@ -26,17 +26,13 @@ func runEmbeddedTurnWithProcessGroup(ctx context.Context, session engine.Session
 		Prompt:  prompt,
 		Intent:  engine.IntentEdit,
 		Timeout: embeddedTurnTimeout(timeoutSeconds),
-		OnProcessStart: func(ref engine.ProcessRef, pgid int) {
-			resolved := pgid
-			if resolved <= 0 {
-				resolved = ref.PGID
-			}
-			if resolved <= 0 {
+		OnProcessStart: func(ref engine.ProcessRef, _ int) {
+			if ref.PGID <= 0 {
 				return
 			}
-			observedPGID.Store(int64(resolved))
+			observedPGID.Store(int64(ref.PGID))
 			if onProcessGroup != nil {
-				onProcessGroup(resolved)
+				onProcessGroup(ref.PGID)
 			}
 		},
 	})

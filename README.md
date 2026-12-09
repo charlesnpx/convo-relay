@@ -216,12 +216,13 @@ Mixed backend runs default the facilitator to Codex with `gpt-5.5` and fallback 
 
 By default, `run` auto-stops when the facilitator's ledger has no contested
 items and at least one settled or withdrawn item after both participants have
-replied, or when the completion-marker string `[[CONVO-RELAY: COMPLETE]]`
-occurs in both participants' latest turns. Participants are instructed to emit
-it as a standalone line; detection checks for the marker string in each turn.
-An empty-ledger stall can also stop with
-`stop_reason: "stalled_no_ledger_signal"`. Auto-stop mode has a safety cap of
-50 rounds.
+replied, or when the facilitator's contested ledger is empty and both
+participants' latest turns include the completion-marker string
+`[[CONVO-RELAY: COMPLETE]]` alongside real content besides the marker.
+Participants are instructed to emit it as a standalone line; detection checks
+for the marker string and non-marker content in each turn. An empty-ledger
+stall can also stop with `stop_reason: "stalled_no_ledger_signal"`. Auto-stop
+mode has a safety cap of 50 rounds.
 
 Force an exact round count:
 
@@ -620,7 +621,6 @@ that file and summarize what each agent found.
 | `--quick` | run, resume | Force 3 participant turns for `run` or 3 additional participant turns for `resume` |
 | `--context FILE [FILE ...]` | run | Attach UTF-8 text context files and persist labeled input-bundle artifacts. Limits: 1 MiB per file, 2 MiB total |
 | `--skill FILE [FILE ...]` | run | Attach UTF-8 capability files and persist labeled input-bundle artifacts |
-| `--recipe-file FILE` | run | Attach session-scoped transient relay recipes from TOML and persist the source artifact |
 | `--recipe ID` | run | Execute a configured recipe directly as the root session |
 | `--plan FILE` | run | Execute a supplied immutable plan document as the root session |
 | `--blobs DIR` | run --plan | Supply `sha256/<digest>` payload files referenced by the plan |

@@ -56,6 +56,18 @@ func Status(_ session.Plan, events []eventlog.Event) StatusView {
 			view.Terminal = false
 			view.Status = "running"
 			view.StopReason = ""
+		case eventlog.CleanupBlockClearedPayload:
+			if view.Terminal && view.Status == "failed" && view.StopReason == "provider_failed" {
+				view.Terminal = false
+				view.Status = "running"
+				view.StopReason = ""
+			}
+		case *eventlog.CleanupBlockClearedPayload:
+			if payload != nil && view.Terminal && view.Status == "failed" && view.StopReason == "provider_failed" {
+				view.Terminal = false
+				view.Status = "running"
+				view.StopReason = ""
+			}
 		case eventlog.TurnStartedPayload:
 			view.Counts.TurnsStarted++
 			view.CurrentRound = max(view.CurrentRound, payload.Round)

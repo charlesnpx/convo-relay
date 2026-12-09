@@ -188,6 +188,7 @@ func (b *embeddedBackend) RunTurn(ctx context.Context, prompt string, options Tu
 		stallTimeoutSeconds = claudeDefaultStallTimeoutSeconds
 		watchdogTimeout = embeddedClaudeDefaultStallTimeout
 	}
+	b.processGroupID.Store(0)
 	result, final, err := runEmbeddedTurnWithProcessGroup(ctx, b.session, b.backendName, b.label, prompt, options.TimeoutSeconds, stallTimeoutSeconds, watchdogTimeout, func(pgid int) {
 		if pgid > 0 {
 			b.processGroupID.Store(int64(pgid))
