@@ -1209,6 +1209,7 @@ func runResume(args []string) {
 	output := ""
 	flags.StringVar(&output, "output", "", "Write transcript or JSON export to file")
 	flags.StringVar(&output, "o", "", "Alias for --output")
+	clearCleanupBlock := flags.Bool("clear-cleanup-block", false, "Re-observe recorded provider process group and clear cleanup_failed if no live members remain")
 	jsonOutput := flags.Bool("json", false, "Emit machine-readable run JSON")
 	registerIgnoredResumeFlags(flags)
 	if err := parseFlags(flags, args); err != nil {
@@ -1226,9 +1227,10 @@ func runResume(args []string) {
 	ctx, stop := signal.NotifyContext(context.Background(), commandInterruptSignals()...)
 	defer stop()
 	result, err := v2RunResume(ctx, resolvedSessionDir, v2ResumeOptions{
-		Prompt:         *prompt,
-		RequestedTurns: effectiveRounds,
-		Verbose:        *verbose || *verboseAlias,
+		Prompt:            *prompt,
+		RequestedTurns:    effectiveRounds,
+		Verbose:           *verbose || *verboseAlias,
+		ClearCleanupBlock: *clearCleanupBlock,
 	})
 	writeRunnerResult(result, err, *jsonOutput, output)
 }
@@ -1287,7 +1289,7 @@ func runControlSteer(args []string) {
 	if err := engine.QueueSteering(sess, promptText); err != nil {
 		var locked *eventlog.WriterLockedError
 		if errors.As(err, &locked) {
-			err = fmt.Errorf("another process holds session %s's writer (usually a running relay); interrupt its relay process directly, then queue steering before its next resume", sess.Plan.SessionID)
+			err = fmt.Errorf("another process holds session %s's writer (usually a running relay); stop it with 'convo-relay control cancel %s', then queue steering before its next resume", sess.Plan.SessionID, sess.Plan.SessionID)
 		}
 		fmt.Fprintf(os.Stderr, "error: %s\n", err)
 		os.Exit(1)
