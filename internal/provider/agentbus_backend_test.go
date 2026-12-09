@@ -844,3 +844,67 @@ func TestEmbeddedCodexEnsureHomeReturnsErrorOnInvalidConfig(t *testing.T) {
 		t.Fatal("codexHomeReady = true after error, want false")
 	}
 }
+
+func TestEmbeddedCodexEnsureHomeResolvesRelativeCodexHomeAndReplacesDanglingAuthLink(t *testing.T) {
+	baseDir := t.TempDir()
+	t.Chdir(baseDir)
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+
+	relCodexHome := "rel-codex"
+	if err := os.MkdirAll(relCodexHome, 0o755); err != nil {
+		t.Fatalf("mkdir relative codex home: %v", err)
+	}
+	authContent := `{"token":"rel-token"}`
+	if err := os.WriteFile(filepath.Join(relCodexHome, "auth.json"), []byte(authContent), 0o600); err != nil {
+		t.Fatalf("write auth.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(relCodexHome, "config.toml"), []byte("model = \"gpt-5.4\"\napproval_policy = \"on-request\"\n"), 0o600); err != nil {
+		t.Fatalf("write config.toml: %v", err)
+	}
+	t.Setenv("CODEX_HOME", relCodexHome)
+
+	backend := newEmbeddedBackend("codex", t.TempDir(), "slot_0", "Codex", "/workspace", SlotConfig{}, &fakeEmbeddedEngineBackend{name: "codex"})
+	if err := os.MkdirAll(backend.codexHome, 0o755); err != nil {
+		t.Fatalf("mkdir isolated codex home: %v", err)
+	}
+	authDst := filepath.Join(backend.codexHome, "auth.json")
+	if err := os.Symlink(filepath.Join(relCodexHome, "auth.json"), authDst); err != nil {
+		t.Fatalf("seed dangling auth symlink: %v", err)
+	}
+
+	if err := backend.ensureCodexHome(); err != nil {
+		t.Fatalf("ensureCodexHome: %v", err)
+	}
+
+	wantAuthTarget := filepath.Join(wd, relCodexHome, "auth.json")
+	gotTarget, err := os.Readlink(authDst)
+	if err != nil || gotTarget != wantAuthTarget {
+		t.Fatalf("auth.json symlink = %q (%v), want %q", gotTarget, err, wantAuthTarget)
+	}
+	gotAuth, err := os.ReadFile(authDst)
+	if err != nil || string(gotAuth) != authContent {
+		t.Fatalf("read auth.json through symlink = %q (%v), want %q", string(gotAuth), err, authContent)
+	}
+
+	rawConfig, err := os.ReadFile(filepath.Join(backend.codexHome, "config.toml"))
+	if err != nil {
+		t.Fatalf("read sanitized config.toml: %v", err)
+	}
+	var parsed map[string]any
+	if err := toml.Unmarshal(rawConfig, &parsed); err != nil {
+		t.Fatalf("unmarshal sanitized config.toml: %v", err)
+	}
+	if _, exists := parsed["model"]; exists {
+		t.Fatalf("sanitized config retained model: %#v", parsed)
+	}
+	if parsed["approval_policy"] != "on-request" {
+		t.Fatalf("approval_policy = %#v, want on-request", parsed["approval_policy"])
+	}
+	features, ok := parsed["features"].(map[string]any)
+	if !ok || features["multi_agent"] != false {
+		t.Fatalf("features = %#v, want multi_agent=false", parsed["features"])
+	}
+}

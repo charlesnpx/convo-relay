@@ -458,18 +458,38 @@ func (b *embeddedBackend) ensureCodexHome() error {
 	if err := os.MkdirAll(b.codexHome, 0o755); err != nil {
 		return err
 	}
-	realCodexHome := resolveRealCodexHome()
+	realCodexHome, err := resolveRealCodexHome()
+	if err != nil {
+		return err
+	}
 	if realCodexHome != "" {
 		authSrc := filepath.Join(realCodexHome, "auth.json")
 		authDst := filepath.Join(b.codexHome, "auth.json")
-		if filepath.Clean(authSrc) != filepath.Clean(authDst) {
+		authDstAbs, err := filepath.Abs(authDst)
+		if err != nil {
+			return fmt.Errorf("resolve codex auth.json path: %w", err)
+		}
+		if authSrc != authDstAbs {
 			if _, err := os.Stat(authSrc); err == nil {
-				if _, lstatErr := os.Lstat(authDst); os.IsNotExist(lstatErr) {
+				info, lstatErr := os.Lstat(authDst)
+				switch {
+				case os.IsNotExist(lstatErr):
 					if err := os.Symlink(authSrc, authDst); err != nil && !os.IsExist(err) {
 						return fmt.Errorf("symlink codex auth.json: %w", err)
 					}
-				} else if lstatErr != nil {
+				case lstatErr != nil:
 					return fmt.Errorf("inspect codex auth.json: %w", lstatErr)
+				case info.Mode()&os.ModeSymlink != 0:
+					if _, statErr := os.Stat(authDst); os.IsNotExist(statErr) {
+						if err := os.Remove(authDst); err != nil && !os.IsNotExist(err) {
+							return fmt.Errorf("remove dangling codex auth.json symlink: %w", err)
+						}
+						if err := os.Symlink(authSrc, authDst); err != nil && !os.IsExist(err) {
+							return fmt.Errorf("symlink codex auth.json: %w", err)
+						}
+					} else if statErr != nil {
+						return fmt.Errorf("stat codex auth.json symlink: %w", statErr)
+					}
 				}
 			} else if !os.IsNotExist(err) {
 				return fmt.Errorf("inspect source codex auth.json: %w", err)
@@ -496,15 +516,20 @@ func (b *embeddedBackend) ensureCodexHome() error {
 	return nil
 }
 
-func resolveRealCodexHome() string {
-	if envHome := strings.TrimSpace(os.Getenv("CODEX_HOME")); envHome != "" {
-		return envHome
+func resolveRealCodexHome() (string, error) {
+	candidate := strings.TrimSpace(os.Getenv("CODEX_HOME"))
+	if candidate == "" {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return "", nil
+		}
+		candidate = filepath.Join(home, ".codex")
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return ""
+	absPath, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", fmt.Errorf("resolve CODEX_HOME: %w", err)
 	}
-	return filepath.Join(home, ".codex")
+	return absPath, nil
 }
 
 func sanitizeCodexConfig(raw []byte) ([]byte, error) {
