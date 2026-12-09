@@ -248,6 +248,10 @@ func runRecipesShow(args []string) {
 	settingsPath := flags.String("settings", "", "Optional settings.toml path")
 	view := flags.String("view", "all", "View: all, declared, or resolved")
 	jsonOutput := flags.Bool("json", false, "Emit machine-readable recipe JSON")
+	var recipeFiles repeatableFlagValue
+	var generatedRecipeFiles repeatableFlagValue
+	flags.Var(&recipeFiles, "recipe-file", "Attach a transient recipe TOML source; may be repeated")
+	flags.Var(&generatedRecipeFiles, "generated-recipe-file", "Attach a generated transient recipe TOML source; may be repeated")
 	if err := parseFlags(flags, args); err != nil {
 		os.Exit(2)
 	}
@@ -259,11 +263,18 @@ func runRecipesShow(args []string) {
 		fmt.Fprintln(os.Stderr, "error: recipes show requires a recipe id")
 		os.Exit(2)
 	}
+	if len(flags.Args()) > 1 {
+		fmt.Fprintf(os.Stderr, "error: recipes show accepts one recipe id, got: %s\n", strings.Join(flags.Args(), " "))
+		os.Exit(2)
+	}
 	if err := validateRecipeView(*view); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %s\n", err)
 		os.Exit(2)
 	}
-	report, err := recipes.BuildRecipeCatalogReportWithOptions(*settingsPath, recipes.RecipeCatalogOptions{})
+	sources := readTransientRecipeSourcesOrExit(recipeFiles, generatedRecipeFiles)
+	report, err := recipes.BuildRecipeCatalogReportWithOptions(*settingsPath, recipes.RecipeCatalogOptions{
+		TransientSources: sources,
+	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %s\n", err)
 		os.Exit(1)
@@ -965,6 +976,9 @@ func runControl(args []string) {
 		os.Exit(2)
 	}
 	switch args[0] {
+	case "--help", "-h":
+		controlUsageTo(os.Stdout)
+		return
 	case "steer":
 		runControlSteer(args[1:])
 	case "approve":
@@ -977,6 +991,16 @@ func runControl(args []string) {
 		fmt.Fprintf(os.Stderr, "error: unknown control subcommand %q\n", args[0])
 		os.Exit(2)
 	}
+}
+
+func controlUsageTo(writer io.Writer) {
+	fmt.Fprintln(writer, "usage: convo-relay control <subcommand> [flags]")
+	fmt.Fprintln(writer, "")
+	fmt.Fprintln(writer, "subcommands:")
+	fmt.Fprintln(writer, "  steer    Queue a prompt for the next resume")
+	fmt.Fprintln(writer, "  approve  Approve a pending child-relay proposal")
+	fmt.Fprintln(writer, "  reject   Reject a pending child-relay proposal")
+	fmt.Fprintln(writer, "  cancel   Send SIGINT to a verified running relay process")
 }
 
 func runControlApprove(args []string) {
@@ -1021,7 +1045,15 @@ func runControlApprove(args []string) {
 		fmt.Fprintf(os.Stderr, "error: %s\n", err)
 		os.Exit(1)
 	}
-	outcome, err := engine.Resume(ctx, sess, relayv2.NewDeps(runtime, executionCWD), "", 0)
+	deps, writer, err := v2PrepareExecution(sess, relayv2.NewDeps(runtime, executionCWD))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %s\n", err)
+		os.Exit(1)
+	}
+	outcome, err := engine.Resume(ctx, sess, deps, "", 0)
+	if closeErr := v2CloseExecution(sess.Root, writer); closeErr != nil {
+		err = errors.Join(err, fmt.Errorf("close event writer: %w", closeErr))
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %s\n", err)
 		if errors.Is(err, context.Canceled) {
@@ -1101,36 +1133,89 @@ func runControlReject(args []string) {
 	fmt.Printf("Rejected %v for %v.\n", report["proposal_id"], report["session_id"])
 }
 
+var ignoredResumeFlagSet = map[string]bool{
+	"mode":               true,
+	"max-rounds":         true,
+	"timeout":            true,
+	"stall-timeout":      true,
+	"settings":           true,
+	"facilitator-model":  true,
+	"facilitator-effort": true,
+	"model-a":            true,
+	"effort-a":           true,
+	"model-b":            true,
+	"effort-b":           true,
+	"replace-a":          true,
+	"replace-b":          true,
+}
+
+type ignoredResumeFlagValues struct {
+	mode              string
+	maxRounds         int
+	timeout           int
+	stallTimeout      int
+	settings          string
+	facilitatorModel  string
+	facilitatorEffort string
+	modelA            string
+	effortA           string
+	modelB            string
+	effortB           string
+	replaceA          string
+	replaceB          string
+}
+
+func registerIgnoredResumeFlags(flags *flag.FlagSet) {
+	var ignored ignoredResumeFlagValues
+	const help = "Ignored on resume; resumed sessions keep their recorded settings"
+	flags.StringVar(&ignored.mode, "mode", "", help)
+	flags.IntVar(&ignored.maxRounds, "max-rounds", 50, help)
+	flags.IntVar(&ignored.timeout, "timeout", 600, help)
+	flags.IntVar(&ignored.stallTimeout, "stall-timeout", 300, help)
+	flags.StringVar(&ignored.settings, "settings", "", help)
+	flags.StringVar(&ignored.facilitatorModel, "facilitator-model", "", help)
+	flags.StringVar(&ignored.facilitatorEffort, "facilitator-effort", "", help)
+	flags.StringVar(&ignored.modelA, "model-a", "", help)
+	flags.StringVar(&ignored.effortA, "effort-a", "", help)
+	flags.StringVar(&ignored.modelB, "model-b", "", help)
+	flags.StringVar(&ignored.effortB, "effort-b", "", help)
+	flags.StringVar(&ignored.replaceA, "replace-a", "", help)
+	flags.StringVar(&ignored.replaceB, "replace-b", "", help)
+}
+
+func warnIgnoredResumeFlags(flags *flag.FlagSet, writer io.Writer) {
+	var ignored []string
+	flags.Visit(func(f *flag.Flag) {
+		if ignoredResumeFlagSet[f.Name] {
+			ignored = append(ignored, "--"+f.Name)
+		}
+	})
+	if len(ignored) == 0 {
+		return
+	}
+	fmt.Fprintf(writer, "warning: resume ignores %s; resumed sessions keep their recorded settings\n", strings.Join(ignored, ", "))
+}
+
 func runResume(args []string) {
 	flags := flag.NewFlagSet("resume", flag.ExitOnError)
 	sessionDir := flags.String("session-dir", "", "Session directory to resume")
 	sessionID := flags.String("session-id", "", "Session id under --home when --session-dir is omitted")
 	relayHome := flags.String("home", "", "Optional relay home; defaults to CODEX_CLAUDE_HOME or ~/.codex-claude")
 	prompt := flags.String("prompt", "", "Optional new direction for the next turn")
-	_ = flags.String("mode", "", "Typed mode control for resumed rounds: adversarial, cooperative, or steelman")
 	rounds := flags.Int("rounds", 0, "Resume for exactly N additional rounds; omit for auto-stop")
-	_ = flags.Int("max-rounds", 50, "Additional-round safety cap when --rounds is omitted")
-	_ = flags.Int("timeout", 600, "Per-turn timeout in seconds")
-	_ = flags.Int("stall-timeout", 300, "Claude JSONL stall timeout in seconds")
-	_ = flags.String("settings", "", "Optional settings.toml path")
-	_ = flags.String("facilitator-model", "", "Facilitator model override")
-	_ = flags.String("facilitator-effort", "", "Facilitator effort override")
 	quick := flags.Bool("quick", false, "Force exactly 3 additional rounds")
 	verbose := flags.Bool("verbose", false, "Print round progress to stderr")
 	verboseAlias := flags.Bool("v", false, "Alias for --verbose")
 	output := ""
 	flags.StringVar(&output, "output", "", "Write transcript or JSON export to file")
 	flags.StringVar(&output, "o", "", "Alias for --output")
-	_ = flags.String("model-a", "", "Model override for slot_0")
-	_ = flags.String("effort-a", "", "Effort override for slot_0")
-	_ = flags.String("model-b", "", "Model override for slot_1")
-	_ = flags.String("effort-b", "", "Effort override for slot_1")
-	_ = flags.String("replace-a", "", "Advanced: replace slot_0 backend/profile for resumed turns")
-	_ = flags.String("replace-b", "", "Advanced: replace slot_1 backend/profile for resumed turns")
+	clearCleanupBlock := flags.Bool("clear-cleanup-block", false, "Re-observe recorded provider process group and clear cleanup_failed if no live members remain")
 	jsonOutput := flags.Bool("json", false, "Emit machine-readable run JSON")
+	registerIgnoredResumeFlags(flags)
 	if err := parseFlags(flags, args); err != nil {
 		os.Exit(2)
 	}
+	warnIgnoredResumeFlags(flags, os.Stderr)
 	resolvedSessionDir, remaining := resolveSessionDirAndArgs(*sessionDir, *sessionID, *relayHome, flags.Args())
 	if *prompt == "" && len(remaining) > 0 {
 		*prompt = strings.Join(remaining, " ")
@@ -1142,9 +1227,10 @@ func runResume(args []string) {
 	ctx, stop := signal.NotifyContext(context.Background(), commandInterruptSignals()...)
 	defer stop()
 	result, err := v2RunResume(ctx, resolvedSessionDir, v2ResumeOptions{
-		Prompt:         *prompt,
-		RequestedTurns: effectiveRounds,
-		Verbose:        *verbose || *verboseAlias,
+		Prompt:            *prompt,
+		RequestedTurns:    effectiveRounds,
+		Verbose:           *verbose || *verboseAlias,
+		ClearCleanupBlock: *clearCleanupBlock,
 	})
 	writeRunnerResult(result, err, *jsonOutput, output)
 }
@@ -1203,7 +1289,7 @@ func runControlSteer(args []string) {
 	if err := engine.QueueSteering(sess, promptText); err != nil {
 		var locked *eventlog.WriterLockedError
 		if errors.As(err, &locked) {
-			err = fmt.Errorf("another process holds session %s's writer (usually a running relay); interrupt its relay process directly, then queue steering before its next resume", sess.Plan.SessionID)
+			err = fmt.Errorf("another process holds session %s's writer (usually a running relay); stop it with 'convo-relay control cancel %s', then queue steering before its next resume", sess.Plan.SessionID, sess.Plan.SessionID)
 		}
 		fmt.Fprintf(os.Stderr, "error: %s\n", err)
 		os.Exit(1)
@@ -1588,7 +1674,7 @@ func usageTo(writer io.Writer) {
 	fmt.Fprintln(writer, "  convo-relay run --task <task> --recipe <id> [--input name=path] [--workspace current|head-copy] [--detach] [--json]")
 	fmt.Fprintln(writer, "  convo-relay run --plan <file> [--detach] [--json]")
 	fmt.Fprintln(writer, "  convo-relay run --plan <file> --blobs <dir> [--detach] [--json]")
-	fmt.Fprintln(writer, "  convo-relay resume <session-id-prefix> --mode steelman --rounds 1 --json")
+	fmt.Fprintln(writer, "  convo-relay resume <session-id-prefix> --rounds 1 --json")
 	fmt.Fprintln(writer, "  convo-relay list --home <relay-home> --json")
 	fmt.Fprintln(writer, "  convo-relay show <session-id-prefix> --json")
 	fmt.Fprintln(writer, "  convo-relay show <session-id-prefix> --graph --json")

@@ -138,10 +138,20 @@ func TestDialogueStopsConvergedAndNoLedgerSignal(t *testing.T) {
 			name: "converged_completion_markers",
 			responses: []fakeResponse{
 				{content: "opening"}, {content: "response"},
-				{content: completionMarker}, {content: completionMarker},
+				{content: "settled summary\n" + completionMarker}, {content: "confirmed summary\n" + completionMarker},
 			},
 			wantTurns:  4,
 			stopReason: stopConverged,
+		},
+		{
+			name: "marker_only_turns_do_not_converge",
+			responses: []fakeResponse{
+				{content: "opening"}, {content: "response"},
+				{content: completionMarker}, {content: completionMarker},
+				{content: "  \n" + completionMarker + "\n"}, {content: completionMarker},
+			},
+			wantTurns:  6,
+			stopReason: stopCompleted,
 		},
 		{
 			name: "stalled_no_ledger_signal",
@@ -228,24 +238,46 @@ func TestDialogueCompletionMarkerRequiresBothLatestSlots(t *testing.T) {
 		mode               string
 		alphaResponses     []string
 		betaResponses      []string
+		facilitatorLedgers []string
 		wantFinishedTurns  int
 		wantStopReason     string
 		wantOpeningIgnored bool
 	}{
 		{
-			name:               "both slots stop despite contested ledger",
-			mode:               session.ModeSteelman,
-			alphaResponses:     []string{completionMarker, "still considering", "still considering"},
-			betaResponses:      []string{completionMarker, "still considering", "still considering"},
+			name:           "contested ledger blocks completion markers",
+			mode:           session.ModeSteelman,
+			alphaResponses: []string{"agreed\n" + completionMarker, "still considering", "still considering"},
+			betaResponses:  []string{"agreed\n" + completionMarker, "still considering", "still considering"},
+			facilitatorLedgers: []string{
+				`{"settled":[],"contested":["opening claim"],"withdrawn":[]}`,
+				`{"settled":[],"contested":["unresolved claim"],"withdrawn":[]}`,
+			},
+			wantFinishedTurns:  12,
+			wantStopReason:     stopCompleted,
+			wantOpeningIgnored: true,
+		},
+		{
+			name:           "clean ledger converges with both slots",
+			mode:           session.ModeSteelman,
+			alphaResponses: []string{"agreed\n" + completionMarker, "still considering", "still considering"},
+			betaResponses:  []string{"agreed\n" + completionMarker, "still considering", "still considering"},
+			facilitatorLedgers: []string{
+				`{"settled":[],"contested":["opening claim"],"withdrawn":[]}`,
+				`{"settled":[],"contested":[],"withdrawn":[]}`,
+			},
 			wantFinishedTurns:  4,
 			wantStopReason:     stopConverged,
 			wantOpeningIgnored: true,
 		},
 		{
-			name:              "one slot marker does not stop",
-			mode:              session.ModeCooperative,
-			alphaResponses:    []string{completionMarker, "still considering", "still considering"},
-			betaResponses:     []string{"still considering", "still considering", "still considering"},
+			name:           "one slot marker does not stop",
+			mode:           session.ModeCooperative,
+			alphaResponses: []string{"agreed\n" + completionMarker, "agreed\n" + completionMarker, "agreed\n" + completionMarker},
+			betaResponses:  []string{"still considering", "still considering", "still considering"},
+			facilitatorLedgers: []string{
+				`{"settled":[],"contested":["opening claim"],"withdrawn":[]}`,
+				`{"settled":[],"contested":[],"withdrawn":[]}`,
+			},
 			wantFinishedTurns: 12,
 			wantStopReason:    stopCompleted,
 		},
@@ -259,9 +291,9 @@ func TestDialogueCompletionMarkerRequiresBothLatestSlots(t *testing.T) {
 			plan.Facilitator = &session.Facilitator{Actor: "facilitator", Cadence: 1}
 			alpha := &fakeBackend{name: "codex", slotID: "alpha", responses: makeResponses(test.alphaResponses)}
 			beta := &fakeBackend{name: "codex", slotID: "beta", responses: makeResponses(test.betaResponses)}
-			facilitatorResponses := []fakeResponse{{content: `{"settled":[],"contested":["opening claim"],"withdrawn":[]}`}}
+			facilitatorResponses := []fakeResponse{{content: test.facilitatorLedgers[0]}}
 			for range 5 {
-				facilitatorResponses = append(facilitatorResponses, fakeResponse{content: `{"settled":[],"contested":["unresolved claim"],"withdrawn":[]}`})
+				facilitatorResponses = append(facilitatorResponses, fakeResponse{content: test.facilitatorLedgers[1]})
 			}
 			facilitator := &fakeBackend{name: "codex", slotID: "facilitator", responses: facilitatorResponses}
 			sess := createSession(t, plan)
@@ -280,6 +312,20 @@ func TestDialogueCompletionMarkerRequiresBothLatestSlots(t *testing.T) {
 				t.Fatalf("round-1 opening claim remained contested in the next facilitator prompt: %q", facilitator.prompts[1])
 			}
 		})
+	}
+}
+
+func TestContextOnlyPromptIncludesConversationTranscript(t *testing.T) {
+	plan := dialoguePlan(2)
+	plan.Investigation = session.InvestigationContextOnly
+	alpha := &fakeBackend{name: "codex", slotID: "alpha", responses: []fakeResponse{{content: "first contribution"}}}
+	beta := &fakeBackend{name: "codex", slotID: "beta", responses: []fakeResponse{{content: "second contribution"}}}
+	sess := createSession(t, plan)
+	if _, err := Run(context.Background(), sess, testDeps(map[string]*fakeBackend{"alpha": alpha, "beta": beta})); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(beta.prompts) != 1 || !strings.Contains(beta.prompts[0], "\nConversation:\nalpha: first contribution\n") {
+		t.Fatalf("context_only prompt omitted conversation transcript: %q", beta.prompts)
 	}
 }
 
@@ -339,8 +385,8 @@ func makeResponses(contents []string) []fakeResponse {
 func TestResumeTurnBudgetGrantRequiresPostGrantDialogueEvidence(t *testing.T) {
 	plan := dialoguePlan(6)
 	plan.Schedule.StopOnConvergence = true
-	alpha := &fakeBackend{name: "codex", slotID: "alpha", responses: []fakeResponse{{content: "opening"}, {content: completionMarker}, {content: completionMarker}}}
-	beta := &fakeBackend{name: "codex", slotID: "beta", responses: []fakeResponse{{content: "response"}, {content: completionMarker}}}
+	alpha := &fakeBackend{name: "codex", slotID: "alpha", responses: []fakeResponse{{content: "opening"}, {content: "agreed\n" + completionMarker}, {content: "reconfirmed\n" + completionMarker}}}
+	beta := &fakeBackend{name: "codex", slotID: "beta", responses: []fakeResponse{{content: "response"}, {content: "confirmed\n" + completionMarker}}}
 	sess := createSession(t, plan)
 	deps := testDeps(map[string]*fakeBackend{"alpha": alpha, "beta": beta})
 
@@ -1338,6 +1384,179 @@ func TestResumeBlocksPersistedCleanupFailure(t *testing.T) {
 	})
 }
 
+func TestResumeClearCleanupBlock(t *testing.T) {
+	t.Run("refuses when recorded process group still has live members", func(t *testing.T) {
+		sess := createSession(t, dialoguePlan(1))
+		alpha := &fakeBackend{
+			name: "codex", slotID: "alpha", state: provider.SlotState{"thread_id": "thread-live"},
+			responses: []fakeResponse{{content: "accepted answer", cleanupFailed: true, processGroupID: 4242}},
+		}
+		if _, err := Run(context.Background(), sess, testDeps(map[string]*fakeBackend{"alpha": alpha})); err != nil {
+			t.Fatalf("initial run: %v", err)
+		}
+		beforeBytes, err := os.ReadFile(filepath.Join(sess.Root, eventlog.EventsFilename))
+		if err != nil {
+			t.Fatalf("read events before refuse: %v", err)
+		}
+
+		reopened, err := session.Open(sess.Root)
+		if err != nil {
+			t.Fatalf("reopen session: %v", err)
+		}
+		freshAlpha := &fakeBackend{name: "codex", slotID: "alpha"}
+		beta := &fakeBackend{name: "codex", slotID: "beta"}
+		deps := testDeps(map[string]*fakeBackend{"alpha": freshAlpha, "beta": beta})
+		deps.ClearCleanupBlock = true
+		deps.ProcessGroupAlive = func(pgid int) (bool, error) {
+			if pgid != 4242 {
+				t.Fatalf("observed pgid = %d, want 4242", pgid)
+			}
+			return true, nil
+		}
+		_, err = Resume(context.Background(), reopened, deps, "", 2)
+		if err == nil || !strings.Contains(err.Error(), "alpha") || !strings.Contains(err.Error(), "4242") {
+			t.Fatalf("refuse error = %v, want actor alpha and pgid 4242", err)
+		}
+		if len(freshAlpha.prompts) != 0 || len(beta.prompts) != 0 {
+			t.Fatalf("backends ran despite live group: alpha=%d beta=%d", len(freshAlpha.prompts), len(beta.prompts))
+		}
+		afterBytes, err := os.ReadFile(filepath.Join(sess.Root, eventlog.EventsFilename))
+		if err != nil {
+			t.Fatalf("read events after refuse: %v", err)
+		}
+		if !bytes.Equal(beforeBytes, afterBytes) {
+			t.Fatalf("refused clear-cleanup-block mutated events.jsonl")
+		}
+	})
+
+	t.Run("refuses when no process group was recorded", func(t *testing.T) {
+		sess := createSession(t, dialoguePlan(1))
+		alpha := &fakeBackend{
+			name: "codex", slotID: "alpha", state: provider.SlotState{"thread_id": "thread-nogroup"},
+			responses: []fakeResponse{{content: "accepted answer", cleanupFailed: true}},
+		}
+		if _, err := Run(context.Background(), sess, testDeps(map[string]*fakeBackend{"alpha": alpha})); err != nil {
+			t.Fatalf("initial run: %v", err)
+		}
+		reopened, err := session.Open(sess.Root)
+		if err != nil {
+			t.Fatalf("reopen session: %v", err)
+		}
+		freshAlpha := &fakeBackend{name: "codex", slotID: "alpha"}
+		deps := testDeps(map[string]*fakeBackend{"alpha": freshAlpha})
+		deps.ClearCleanupBlock = true
+		deps.ProcessGroupAlive = func(pgid int) (bool, error) {
+			t.Fatalf("ProcessGroupAlive should not be called when pgid is unrecorded (got %d)", pgid)
+			return false, nil
+		}
+		_, err = Resume(context.Background(), reopened, deps, "", 2)
+		if err == nil || !strings.Contains(err.Error(), "alpha") || !strings.Contains(err.Error(), "pgid 0") {
+			t.Fatalf("missing-pgid refuse error = %v, want actor alpha and pgid 0", err)
+		}
+	})
+
+	t.Run("clears block via append-only event and continues when group is empty", func(t *testing.T) {
+		sess := createSession(t, dialoguePlan(1))
+		alpha := &fakeBackend{
+			name: "codex", slotID: "alpha", state: provider.SlotState{"thread_id": "thread-clear"},
+			responses: []fakeResponse{{content: "accepted answer", cleanupFailed: true, processGroupID: 4242}},
+		}
+		if _, err := Run(context.Background(), sess, testDeps(map[string]*fakeBackend{"alpha": alpha})); err != nil {
+			t.Fatalf("initial run: %v", err)
+		}
+		beforeBytes, err := os.ReadFile(filepath.Join(sess.Root, eventlog.EventsFilename))
+		if err != nil {
+			t.Fatalf("read events before clear: %v", err)
+		}
+
+		reopened, err := session.Open(sess.Root)
+		if err != nil {
+			t.Fatalf("reopen session: %v", err)
+		}
+		freshAlpha := &fakeBackend{name: "codex", slotID: "alpha", responses: []fakeResponse{{content: "alpha resumed"}}}
+		beta := &fakeBackend{name: "codex", slotID: "beta", responses: []fakeResponse{{content: "beta resumed"}}}
+		deps := testDeps(map[string]*fakeBackend{"alpha": freshAlpha, "beta": beta})
+		deps.ClearCleanupBlock = true
+		deps.ProcessGroupAlive = func(pgid int) (bool, error) {
+			if pgid != 4242 {
+				t.Fatalf("observed pgid = %d, want 4242", pgid)
+			}
+			return false, nil
+		}
+		outcome, err := Resume(context.Background(), reopened, deps, "", 2)
+		if err != nil || outcome.Status != statusCompleted || outcome.Result != "alpha resumed" {
+			t.Fatalf("cleared resume outcome=%#v err=%v", outcome, err)
+		}
+		if len(beta.prompts) != 1 || len(freshAlpha.prompts) != 1 {
+			t.Fatalf("resumed turns beta=%d alpha=%d, want 1 each", len(beta.prompts), len(freshAlpha.prompts))
+		}
+		afterBytes, err := os.ReadFile(filepath.Join(sess.Root, eventlog.EventsFilename))
+		if err != nil {
+			t.Fatalf("read events after clear: %v", err)
+		}
+		if !bytes.HasPrefix(afterBytes, beforeBytes) {
+			t.Fatalf("events.jsonl was not append-only after clearing cleanup block")
+		}
+		var cleared eventlog.CleanupBlockClearedPayload
+		var foundCleared bool
+		for _, event := range sessionEvents(t, reopened) {
+			if payload, ok := event.Payload.(eventlog.CleanupBlockClearedPayload); ok {
+				cleared = payload
+				foundCleared = true
+			}
+		}
+		if !foundCleared || cleared.ActorID != "alpha" || cleared.ProcessGroupID != 4242 {
+			t.Fatalf("cleanup_block.cleared event = %#v found=%t", cleared, foundCleared)
+		}
+	})
+
+	t.Run("clears canceled turn cleanup block and retries turn", func(t *testing.T) {
+		sess := createSession(t, dialoguePlan(1))
+		started := make(chan struct{})
+		alpha := &fakeBackend{
+			name: "codex", slotID: "alpha", state: provider.SlotState{"thread_id": "thread-canceled"},
+			responses: []fakeResponse{{content: "partial", cleanupFailed: true, processGroupID: 5353, waitForCancel: true, started: started}},
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, err := Run(ctx, sess, testDeps(map[string]*fakeBackend{"alpha": alpha}))
+			done <- err
+		}()
+		select {
+		case <-started:
+			cancel()
+		case <-time.After(5 * time.Second):
+			t.Fatal("turn did not start")
+		}
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("initial cancel error = %v", err)
+		}
+
+		reopened, err := session.Open(sess.Root)
+		if err != nil {
+			t.Fatalf("reopen session: %v", err)
+		}
+		freshAlpha := &fakeBackend{name: "codex", slotID: "alpha", responses: []fakeResponse{{content: "recovered after clear"}}}
+		deps := testDeps(map[string]*fakeBackend{"alpha": freshAlpha})
+		deps.ClearCleanupBlock = true
+		deps.ProcessGroupAlive = func(pgid int) (bool, error) {
+			if pgid != 5353 {
+				t.Fatalf("observed pgid = %d, want 5353", pgid)
+			}
+			return false, nil
+		}
+		outcome, err := Resume(context.Background(), reopened, deps, "", 0)
+		if err != nil || outcome.Status != statusCompleted || outcome.Result != "recovered after clear" {
+			t.Fatalf("cleared canceled resume outcome=%#v err=%v", outcome, err)
+		}
+		if len(freshAlpha.prompts) != 1 {
+			t.Fatalf("alpha retry turns = %d, want 1", len(freshAlpha.prompts))
+		}
+	})
+}
+
 func TestChildRequestsAdmitAndRejectWithoutRunningDeniedChildren(t *testing.T) {
 	cases := []struct {
 		name             string
@@ -2182,14 +2401,15 @@ func TestBlobReferencesAreVerifiedBeforeEventAppend(t *testing.T) {
 }
 
 type fakeResponse struct {
-	content       string
-	err           error
-	timedOut      bool
-	stalled       bool
-	recovered     bool
-	cleanupFailed bool
-	waitForCancel bool
-	started       chan struct{}
+	content        string
+	err            error
+	timedOut       bool
+	stalled        bool
+	recovered      bool
+	cleanupFailed  bool
+	processGroupID int
+	waitForCancel  bool
+	started        chan struct{}
 }
 
 type fakeBackend struct {
@@ -2207,7 +2427,7 @@ func (b *fakeBackend) Name() string   { return b.name }
 func (b *fakeBackend) SlotID() string { return b.slotID }
 func (b *fakeBackend) Label() string  { return b.slotID }
 
-func (b *fakeBackend) RunTurn(ctx context.Context, prompt string, _ provider.TurnOptions) (provider.TurnResult, error) {
+func (b *fakeBackend) RunTurn(ctx context.Context, prompt string, options provider.TurnOptions) (provider.TurnResult, error) {
 	if len(b.restored) > 0 && b.restored[len(b.restored)-1]["cleanup_failed"] == true {
 		return provider.TurnResult{}, fmt.Errorf("provider conversation is blocked: cleanup failed")
 	}
@@ -2220,19 +2440,27 @@ func (b *fakeBackend) RunTurn(ctx context.Context, prompt string, _ provider.Tur
 		return provider.TurnResult{Content: "default"}, nil
 	}
 	response := b.responses[index]
+	if response.processGroupID > 0 && options.OnProcessGroup != nil {
+		options.OnProcessGroup(response.processGroupID)
+	}
 	if response.waitForCancel {
 		if response.started != nil {
 			close(response.started)
 		}
 		<-ctx.Done()
-		return provider.TurnResult{Content: response.content, CleanupFailed: response.cleanupFailed}, ctx.Err()
+		return provider.TurnResult{
+			Content:        response.content,
+			CleanupFailed:  response.cleanupFailed,
+			ProcessGroupID: response.processGroupID,
+		}, ctx.Err()
 	}
 	return provider.TurnResult{
-		Content:       response.content,
-		TimedOut:      response.timedOut,
-		Stalled:       response.stalled,
-		Recovered:     response.recovered,
-		CleanupFailed: response.cleanupFailed,
+		Content:        response.content,
+		TimedOut:       response.timedOut,
+		Stalled:        response.stalled,
+		Recovered:      response.recovered,
+		CleanupFailed:  response.cleanupFailed,
+		ProcessGroupID: response.processGroupID,
 	}, response.err
 }
 

@@ -216,12 +216,13 @@ Mixed backend runs default the facilitator to Codex with `gpt-5.5` and fallback 
 
 By default, `run` auto-stops when the facilitator's ledger has no contested
 items and at least one settled or withdrawn item after both participants have
-replied, or when the completion-marker string `[[CONVO-RELAY: COMPLETE]]`
-occurs in both participants' latest turns. Participants are instructed to emit
-it as a standalone line; detection checks for the marker string in each turn.
-An empty-ledger stall can also stop with
-`stop_reason: "stalled_no_ledger_signal"`. Auto-stop mode has a safety cap of
-50 rounds.
+replied, or when the facilitator's contested ledger is empty and both
+participants' latest turns include the completion-marker string
+`[[CONVO-RELAY: COMPLETE]]` alongside real content besides the marker.
+Participants are instructed to emit it as a standalone line; detection checks
+for the marker string and non-marker content in each turn. An empty-ledger
+stall can also stop with `stop_reason: "stalled_no_ledger_signal"`. Auto-stop
+mode has a safety cap of 50 rounds.
 
 Force an exact round count:
 
@@ -362,6 +363,8 @@ convo-relay recipes list
 convo-relay recipes list --status all --json
 convo-relay recipes show review-panel
 convo-relay recipes show review-panel --view resolved
+convo-relay recipes show local-review --recipe-file ./local-recipes.toml
+convo-relay recipes show generated-review --generated-recipe-file ./generated.toml
 convo-relay recipes doctor
 convo-relay recipes compile review-panel --json
 ```
@@ -370,7 +373,8 @@ convo-relay recipes compile review-panel --json
 includes all statuses unless `--status` is supplied, including invalid or
 skipped parseable records that would otherwise be hidden by runtime
 normalization. `recipes show` reports declared recipe data and resolved
-participant/backend readiness. `recipes doctor` validates settings parseability,
+participant/backend readiness, and accepts repeatable `--recipe-file <path>` and
+`--generated-recipe-file <path>` flags (use `-` to read from stdin). `recipes doctor` validates settings parseability,
 recipe/profile references, installation-only backend readiness, and grouped
 root-cause diagnostics.
 
@@ -514,15 +518,18 @@ metadata. `resume --rounds N` grants up to N additional participant turns;
 earlier if it converges. If a session has already completed, provide a new turn
 budget to grant it more work. Without one, a completed session has nothing left
 to resume. Resume inherits the original context refs, mode, and agent pairing.
-It rejects new `--context` and `--skill` files. This build does not apply
-`resume --max-rounds` or resume-time settings, mode, timeout, model, effort,
-facilitator, or backend-replacement overrides.
+It rejects new `--context` and `--skill` files. Passing `resume --max-rounds` or
+resume-time settings, mode, timeout, model, effort, facilitator, or
+backend-replacement override flags prints a stderr warning and is ignored;
+resumed sessions keep their recorded settings. If an earlier turn failed cleanup
+and blocked a provider actor, pass `resume --clear-cleanup-block` to re-observe
+the recorded provider process group, append a `cleanup_block.cleared` event and
+continue if no members remain, or refuse with the actor and pgid otherwise.
 Like `run`, `resume` writes an export only when `-o` / `--output` is supplied.
 
 `resume` keeps the original pairing and slot order. It uses the runtime config
 snapshot saved at launch, so later settings file edits do not change backend
-profiles or relay recipes. This build does not apply resume-time settings, mode,
-timeout, model, effort, or backend-replacement overrides.
+profiles or relay recipes.
 
 ### Steer or stop a session
 
@@ -532,13 +539,18 @@ Queue a prompt for the next resume of a session that is not running:
 convo-relay control steer a1b2c3d4 "Focus on failure modes before continuing"
 ```
 
-To interrupt a running relay, send `SIGINT` to its owning process. `control
-cancel` checks whether that process is still active and tells you when direct
-interruption is required:
+To stop a running relay, run `control cancel` (use `convo-relay control --help`
+or `-h` to list control subcommands):
 
 ```bash
 convo-relay control cancel a1b2c3d4
 ```
+
+Each active relay records its PID and process start token under the session's
+writer lock. `control cancel` verifies that the writer lock is held, the
+recorded PID is live, and the process start token matches before sending
+`SIGINT`. If the recorded owner is missing, dead, or mismatched, `control
+cancel` reports a stale owner and does not signal.
 
 A session without a pending decision reports `running` while its writer lock
 is held and `interrupted` after the lock is released without a terminal event;
@@ -546,8 +558,7 @@ use `resume` to continue its remaining work. Steering is accepted only after
 the session stops and applies at its next resume. For a completed session, use
 `convo-relay resume <id> "<direction>" --rounds <N>` to continue it. This build
 does not accept a new context file on `resume`. `awaiting_decision` remains
-visible until the pending proposal is resolved. `control cancel` does not send
-a signal itself.
+visible until the pending proposal is resolved.
 
 Use `show --diff` for contested and withdrawn ledger evolution by round, and
 `show --proposals` to inspect dynamic spawn proposals. Use `control approve`
@@ -610,7 +621,6 @@ that file and summarize what each agent found.
 | `--quick` | run, resume | Force 3 participant turns for `run` or 3 additional participant turns for `resume` |
 | `--context FILE [FILE ...]` | run | Attach UTF-8 text context files and persist labeled input-bundle artifacts. Limits: 1 MiB per file, 2 MiB total |
 | `--skill FILE [FILE ...]` | run | Attach UTF-8 capability files and persist labeled input-bundle artifacts |
-| `--recipe-file FILE` | run | Attach session-scoped transient relay recipes from TOML and persist the source artifact |
 | `--recipe ID` | run | Execute a configured recipe directly as the root session |
 | `--plan FILE` | run | Execute a supplied immutable plan document as the root session |
 | `--blobs DIR` | run --plan | Supply `sha256/<digest>` payload files referenced by the plan |
@@ -629,6 +639,9 @@ that file and summarize what each agent found.
 | `--json` | run, resume, list, show, control, export, recipes, clean, doctor, version | Use JSON instead of markdown |
 | `--status {usable,unavailable,invalid,skipped,all}` | recipes list | Filter recipes by catalog status |
 | `--view {all,declared,resolved}` | recipes show | Select declared and/or resolved recipe details |
+| `--recipe-file FILE` | run, recipes show, recipes doctor, recipes compile | Attach a transient recipe TOML source (`-` reads stdin); may be repeated |
+| `--generated-recipe-file FILE` | run, recipes show, recipes doctor, recipes compile | Attach a generated transient recipe TOML source (`-` reads stdin); may be repeated |
+| `--clear-cleanup-block` | resume | Re-observe recorded provider process group and clear `cleanup_failed` if empty |
 | `--all` | clean | Mark orphaned sessions across a relay home |
 | `--probe-auth` | doctor | Run supported non-model authentication probes |
 | `--limit N` | list, clean --all | Max sessions to show or scan |

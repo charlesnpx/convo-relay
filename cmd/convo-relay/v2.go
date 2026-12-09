@@ -9,7 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -29,6 +32,17 @@ const (
 	v2PromptInputMaxBytes   = int64(1 << 20)
 	v2PromptInputTotalBytes = int64(2 << 20)
 	v2TextMediaType         = "text/plain; charset=utf-8"
+	v2OwnerFilename         = "owner.json"
+)
+
+type v2OwnerRecord struct {
+	PID        int    `json:"pid"`
+	StartToken string `json:"start_token"`
+}
+
+var (
+	v2ProcessStartToken    = observeProcessStartToken
+	v2SendProcessInterrupt = sendProcessInterrupt
 )
 
 type v2Input struct {
@@ -111,9 +125,10 @@ type v2SuppliedPlanRunOptions struct {
 }
 
 type v2ResumeOptions struct {
-	Prompt         string
-	RequestedTurns int
-	Verbose        bool
+	Prompt            string
+	RequestedTurns    int
+	Verbose           bool
+	ClearCleanupBlock bool
 }
 
 // v2ProposalReport derives proposal state from the graph's one event projection.
@@ -131,17 +146,37 @@ func v2ProposalReport(sess *session.Session) (map[string]any, error) {
 	return map[string]any{"session_id": sess.Plan.SessionID, "proposals": items}, nil
 }
 
-// v2CancelReport deliberately does not append an event. A separate control
-// process cannot append while the executing engine owns events.lock, and the
-// v2 format intentionally has no persisted PID to signal. The writer lease is
-// therefore only an authoritative liveness check; an active run must receive
-// its interrupt directly.
+// v2CancelReport verifies the recorded relay owner under the session's writer
+// lock before sending SIGINT, and refuses to signal when the owner is stale or
+// unverified. It does not append events.
 func v2CancelReport(sess *session.Session) (map[string]any, error) {
 	lease, err := eventlog.AcquireWriterLease(sess.Root)
 	if err != nil {
 		var locked *eventlog.WriterLockedError
 		if errors.As(err, &locked) {
-			return nil, fmt.Errorf("session %s is running; interrupt its relay process directly", sess.Plan.SessionID)
+			owner, found, ownerErr := v2ReadOwner(sess.Root)
+			if !found || ownerErr != nil {
+				return nil, fmt.Errorf("session %s has a stale or missing owner record; not signaling", sess.Plan.SessionID)
+			}
+			token, live, observeErr := v2ProcessStartToken(owner.PID)
+			if observeErr != nil {
+				return nil, fmt.Errorf("verify owner pid %d for session %s: %w; not signaling", owner.PID, sess.Plan.SessionID, observeErr)
+			}
+			if !live || token != owner.StartToken {
+				return nil, fmt.Errorf("session %s has a stale owner (pid %d); not signaling", sess.Plan.SessionID, owner.PID)
+			}
+			if sigErr := v2SendProcessInterrupt(owner.PID); sigErr != nil {
+				if errors.Is(sigErr, os.ErrProcessDone) {
+					return nil, fmt.Errorf("session %s has a stale owner (pid %d); not signaling", sess.Plan.SessionID, owner.PID)
+				}
+				return nil, fmt.Errorf("signal session %s owner pid %d: %w", sess.Plan.SessionID, owner.PID, sigErr)
+			}
+			return map[string]any{
+				"session_id": sess.Plan.SessionID,
+				"status":     "canceling",
+				"pid":        owner.PID,
+				"signal":     "SIGINT",
+			}, nil
 		}
 		return nil, err
 	}
@@ -153,10 +188,203 @@ func v2CancelReport(sess *session.Session) (map[string]any, error) {
 		return nil, err
 	}
 	status := sessionview.Status(sess.Plan, events)
-	if !status.Terminal {
-		return nil, errors.New("no owning process is active; the session is not running")
+	if status.Terminal {
+		return map[string]any{"session_id": sess.Plan.SessionID, "status": sessionview.PublicStatus(status.Status, status.StopReason)}, nil
 	}
-	return map[string]any{"session_id": sess.Plan.SessionID, "status": sessionview.PublicStatus(status.Status, status.StopReason)}, nil
+	owner, found, ownerErr := v2ReadOwner(sess.Root)
+	if found {
+		if ownerErr == nil && owner.PID > 0 {
+			return nil, fmt.Errorf("session %s has a stale owner (pid %d); writer lock is not held; not signaling", sess.Plan.SessionID, owner.PID)
+		}
+		return nil, fmt.Errorf("session %s has a stale owner record; writer lock is not held; not signaling", sess.Plan.SessionID)
+	}
+	return nil, errors.New("no owning process is active; the session is not running")
+}
+
+func v2OwnerPath(sessionRoot string) string {
+	return filepath.Join(sessionRoot, "runtime", v2OwnerFilename)
+}
+
+func v2RecordOwner(sessionRoot string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	pid := os.Getpid()
+	token, live, err := v2ProcessStartToken(pid)
+	if err != nil {
+		return fmt.Errorf("observe process start token for pid %d: %w", pid, err)
+	}
+	if !live || strings.TrimSpace(token) == "" {
+		return fmt.Errorf("could not observe live process start token for pid %d", pid)
+	}
+	runtimeDir := filepath.Join(sessionRoot, "runtime")
+	dirInfo, err := os.Lstat(runtimeDir)
+	if err != nil {
+		return err
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return errors.New("session runtime directory must be a real directory")
+	}
+	ownerPath := v2OwnerPath(sessionRoot)
+	if info, err := os.Lstat(ownerPath); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return errors.New("owner record path must be a regular file")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	body, err := json.Marshal(v2OwnerRecord{PID: pid, StartToken: token})
+	if err != nil {
+		return err
+	}
+	body = append(body, '\n')
+	tmpFile, err := os.CreateTemp(runtimeDir, "owner-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := func() {
+		_ = os.Remove(tmpPath)
+	}
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		cleanupTmp()
+		return err
+	}
+	if _, err := tmpFile.Write(body); err != nil {
+		_ = tmpFile.Close()
+		cleanupTmp()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		cleanupTmp()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		cleanupTmp()
+		return err
+	}
+	if err := os.Rename(tmpPath, ownerPath); err != nil {
+		cleanupTmp()
+		return err
+	}
+	return nil
+}
+
+func v2ClearOwner(sessionRoot string) error {
+	if err := os.Remove(v2OwnerPath(sessionRoot)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func v2ReadOwner(sessionRoot string) (v2OwnerRecord, bool, error) {
+	ownerPath := v2OwnerPath(sessionRoot)
+	info, err := os.Lstat(ownerPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return v2OwnerRecord{}, false, nil
+		}
+		return v2OwnerRecord{}, false, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return v2OwnerRecord{}, true, errors.New("owner record must be a regular file")
+	}
+	body, err := os.ReadFile(ownerPath)
+	if err != nil {
+		return v2OwnerRecord{}, true, err
+	}
+	var owner v2OwnerRecord
+	if err := json.Unmarshal(body, &owner); err != nil {
+		return v2OwnerRecord{}, true, err
+	}
+	if owner.PID <= 0 || strings.TrimSpace(owner.StartToken) == "" {
+		return v2OwnerRecord{}, true, errors.New("owner record is incomplete")
+	}
+	return owner, true, nil
+}
+
+func observeProcessStartToken(pid int) (string, bool, error) {
+	if pid <= 0 {
+		return "", false, nil
+	}
+	if runtime.GOOS == "windows" {
+		return "", false, errors.New("process start token inspection is unsupported on windows")
+	}
+	if runtime.GOOS == "linux" {
+		body, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return "", false, nil
+			}
+			return "", false, err
+		}
+		text := string(body)
+		closeIdx := strings.LastIndexByte(text, ')')
+		if closeIdx < 0 || closeIdx+1 >= len(text) {
+			return "", false, fmt.Errorf("malformed /proc/%d/stat", pid)
+		}
+		fields := strings.Fields(text[closeIdx+1:])
+		if len(fields) <= 19 {
+			return "", false, fmt.Errorf("incomplete /proc/%d/stat", pid)
+		}
+		if fields[0] == "Z" || fields[0] == "X" {
+			return "", false, nil
+		}
+		return "linux-starttime:" + fields[19], true, nil
+	}
+	psPath := "ps"
+	if _, err := os.Stat("/bin/ps"); err == nil {
+		psPath = "/bin/ps"
+	}
+	command := exec.Command(psPath, "-o", "stat=,lstart=", "-p", strconv.Itoa(pid))
+	command.Env = envWithOverrides(os.Environ(), map[string]string{
+		"LC_ALL": "C",
+		"TZ":     "UTC",
+	})
+	output, err := command.Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	fields := strings.Fields(string(output))
+	if len(fields) < 2 {
+		return "", false, nil
+	}
+	if strings.HasPrefix(fields[0], "Z") || strings.HasPrefix(fields[0], "X") {
+		return "", false, nil
+	}
+	return "ps-lstart:" + strings.Join(fields[1:], " "), true, nil
+}
+
+func envWithOverrides(base []string, overrides map[string]string) []string {
+	result := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		key, _, _ := strings.Cut(entry, "=")
+		if _, replaced := overrides[key]; replaced {
+			continue
+		}
+		result = append(result, entry)
+	}
+	for key, value := range overrides {
+		result = append(result, key+"="+value)
+	}
+	return result
+}
+
+func sendProcessInterrupt(pid int) error {
+	if runtime.GOOS == "windows" {
+		return errors.New("signaling a running relay process is unsupported on windows")
+	}
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return err
+	}
+	return proc.Signal(os.Interrupt)
 }
 
 func v2RunOrdinary(ctx context.Context, options v2OrdinaryRunOptions) (map[string]any, error) {
@@ -231,7 +459,7 @@ func v2RunOrdinary(ctx context.Context, options v2OrdinaryRunOptions) (map[strin
 	if err != nil {
 		return nil, err
 	}
-	return v2Run(ctx, sess, runtime, materialized.ExecutionCWD, false, "", 0, options.Verbose)
+	return v2Run(ctx, sess, runtime, materialized.ExecutionCWD, false, "", 0, options.Verbose, false)
 }
 
 func v2RunRecipe(ctx context.Context, options v2RecipeRunOptions) (map[string]any, error) {
@@ -296,7 +524,7 @@ func v2RunRecipe(ctx context.Context, options v2RecipeRunOptions) (map[string]an
 	if err != nil {
 		return nil, err
 	}
-	return v2Run(ctx, sess, runtime, materialized.ExecutionCWD, false, "", 0, options.Verbose)
+	return v2Run(ctx, sess, runtime, materialized.ExecutionCWD, false, "", 0, options.Verbose, false)
 }
 
 func v2RunSuppliedPlan(ctx context.Context, options v2SuppliedPlanRunOptions) (map[string]any, error) {
@@ -339,7 +567,7 @@ func v2RunSuppliedPlan(ctx context.Context, options v2SuppliedPlanRunOptions) (m
 	if err != nil {
 		return nil, err
 	}
-	return v2Run(ctx, sess, runtime, materialized.ExecutionCWD, false, "", 0, options.Verbose)
+	return v2Run(ctx, sess, runtime, materialized.ExecutionCWD, false, "", 0, options.Verbose, false)
 }
 
 func readSuppliedPlan(filename string) (session.Plan, error) {
@@ -422,7 +650,7 @@ func v2RunResume(ctx context.Context, sessionDir string, options v2ResumeOptions
 	if err != nil {
 		return nil, err
 	}
-	return v2Run(ctx, sess, runtime, executionCWD, true, options.Prompt, options.RequestedTurns, options.Verbose)
+	return v2Run(ctx, sess, runtime, executionCWD, true, options.Prompt, options.RequestedTurns, options.Verbose, options.ClearCleanupBlock)
 }
 
 func v2WorkspaceMode(mode string) (string, error) {
@@ -639,23 +867,30 @@ func v2PrepareWorkspace(ctx context.Context, sess *session.Session, options v2Wo
 	return workspace.Prepare(ctx, sess, workspace.Options{LaunchCWD: launchCWD, Mode: options.Mode})
 }
 
-func v2Run(ctx context.Context, sess *session.Session, runtime relayv2.Runtime, executionCWD string, resume bool, prompt string, requestedTurns int, verbose bool) (map[string]any, error) {
+func v2Run(ctx context.Context, sess *session.Session, runtime relayv2.Runtime, executionCWD string, resume bool, prompt string, requestedTurns int, verbose bool, clearCleanupBlock bool) (map[string]any, error) {
 	deps := relayv2.NewDeps(runtime, executionCWD)
 	if verbose {
 		deps.ProgressWriter = os.Stderr
 	}
+	deps.ClearCleanupBlock = clearCleanupBlock
 	deps, writer, err := v2PrepareExecution(sess, deps)
 	if err != nil {
 		return nil, err
 	}
-	defer writer.Close()
+	closed := false
+	defer func() {
+		if !closed {
+			_ = v2CloseExecution(sess.Root, writer)
+		}
+	}()
 	var runErr error
 	if resume {
 		_, runErr = engine.Resume(ctx, sess, deps, prompt, requestedTurns)
 	} else {
 		_, runErr = engine.Run(ctx, sess, deps)
 	}
-	if closeErr := writer.Close(); closeErr != nil {
+	closed = true
+	if closeErr := v2CloseExecution(sess.Root, writer); closeErr != nil {
 		runErr = errors.Join(runErr, fmt.Errorf("close event writer: %w", closeErr))
 	}
 	report, reportErr := v2BuildReportMap(sess)
@@ -674,12 +909,25 @@ func v2PrepareExecution(sess *session.Session, deps engine.Deps) (engine.Deps, *
 	if err != nil {
 		return engine.Deps{}, nil, fmt.Errorf("open event writer: %w", err)
 	}
+	if err := v2RecordOwner(sess.Root); err != nil {
+		closeErr := writer.Close()
+		return engine.Deps{}, nil, fmt.Errorf("record relay owner: %w", errors.Join(err, closeErr))
+	}
 	deps.Writer = writer
 	if err := writeDetachedStartupAck(sess.Plan.SessionID); err != nil {
-		closeErr := writer.Close()
+		closeErr := v2CloseExecution(sess.Root, writer)
 		return engine.Deps{}, nil, fmt.Errorf("acknowledge detached run startup: %w", errors.Join(err, closeErr))
 	}
 	return deps, writer, nil
+}
+
+func v2CloseExecution(sessionRoot string, writer *eventlog.Writer) error {
+	clearErr := v2ClearOwner(sessionRoot)
+	var closeErr error
+	if writer != nil {
+		closeErr = writer.Close()
+	}
+	return errors.Join(clearErr, closeErr)
 }
 
 func v2RecipePlan(

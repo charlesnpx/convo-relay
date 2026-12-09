@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/charlesnpx/convo-relay/v2/internal/blobstore"
@@ -76,6 +77,12 @@ type Deps struct {
 	// RetrySleeper waits between retryable provider attempts. A nil value uses
 	// the context-aware production sleeper; tests can replace it to avoid time.
 	RetrySleeper func(context.Context, time.Duration) error
+	// ClearCleanupBlock instructs Resume to re-observe recorded provider process
+	// groups for cleanup-blocked actors and clear the block when empty.
+	ClearCleanupBlock bool
+	// ProcessGroupAlive checks whether any process remains in the given process
+	// group. A nil value uses provider.ProcessGroupAlive.
+	ProcessGroupAlive func(int) (bool, error)
 }
 
 // Outcome contains the parent-facing result and execution classification needed
@@ -159,6 +166,11 @@ func Resume(ctx context.Context, sess *session.Session, deps Deps, prompt string
 	}
 	if err := runner.rebuildExecutionState(events); err != nil {
 		return Outcome{}, err
+	}
+	if runner.deps.ClearCleanupBlock {
+		if err := runner.clearCleanupBlocks(); err != nil {
+			return Outcome{}, err
+		}
 	}
 	if runner.state.terminal != nil && !runner.hasUnstartedGrantedWork() && requestedTurns == 0 {
 		return runner.outcome(), nil
@@ -372,6 +384,7 @@ type executionState struct {
 	steering              []*steeringState
 	providerSessions      map[string]string
 	providerCleanupFailed map[string]bool
+	providerCleanupPGIDs  map[string]int
 	resultValidation      string
 }
 
@@ -383,10 +396,12 @@ type turnState struct {
 }
 
 type attemptState struct {
-	Attempt int
-	Outcome string
-	Content blobstore.BlobRef
-	Failure *providerFailureState
+	Attempt        int
+	Outcome        string
+	Content        blobstore.BlobRef
+	CleanupFailed  bool
+	CleanupCleared bool
+	Failure        *providerFailureState
 }
 
 type providerFailureState struct {
@@ -530,6 +545,7 @@ func newExecutionState() *executionState {
 		requests:              make(map[string]*childState),
 		providerSessions:      make(map[string]string),
 		providerCleanupFailed: make(map[string]bool),
+		providerCleanupPGIDs:  make(map[string]int),
 	}
 }
 
@@ -594,6 +610,46 @@ func (r *runner) backend(actor session.Actor) (provider.Backend, error) {
 
 func cleanupFailureError(actorID string) error {
 	return fmt.Errorf("provider conversation for %s is blocked: cleanup failed and process retirement is unconfirmed", actorID)
+}
+
+func (r *runner) clearCleanupBlocks() error {
+	blockedActors := make([]string, 0, len(r.state.providerCleanupFailed))
+	for actorID, blocked := range r.state.providerCleanupFailed {
+		if blocked {
+			blockedActors = append(blockedActors, actorID)
+		}
+	}
+	if len(blockedActors) == 0 {
+		return nil
+	}
+	sort.Strings(blockedActors)
+	checkAlive := r.deps.ProcessGroupAlive
+	if checkAlive == nil {
+		checkAlive = provider.ProcessGroupAlive
+	}
+	for _, actorID := range blockedActors {
+		pgid := r.state.providerCleanupPGIDs[actorID]
+		if pgid <= 0 {
+			return fmt.Errorf("cannot clear cleanup block for %s (pgid %d): no provider process group was recorded", actorID, pgid)
+		}
+		alive, err := checkAlive(pgid)
+		if err != nil {
+			return fmt.Errorf("cannot clear cleanup block for %s (pgid %d): %w", actorID, pgid, err)
+		}
+		if alive {
+			return fmt.Errorf("cannot clear cleanup block for %s (pgid %d): provider process group still has live members", actorID, pgid)
+		}
+	}
+	for _, actorID := range blockedActors {
+		pgid := r.state.providerCleanupPGIDs[actorID]
+		if err := r.append(eventlog.CleanupBlockClearedPayload{
+			ActorID:        actorID,
+			ProcessGroupID: pgid,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func providerState(backend, continuation string) provider.SlotState {
@@ -778,8 +834,14 @@ func (r *runner) reduceEvent(event eventlog.Event) error {
 		}
 		attempt.Outcome = payload.Outcome
 		attempt.Content = payload.Content
+		attempt.CleanupFailed = payload.CleanupFailed
 		if payload.CleanupFailed {
 			state.providerCleanupFailed[payload.ActorID] = true
+			if payload.ProviderProcessGroupID > 0 {
+				state.providerCleanupPGIDs[payload.ActorID] = payload.ProviderProcessGroupID
+			} else {
+				delete(state.providerCleanupPGIDs, payload.ActorID)
+			}
 		}
 		if payload.Outcome == "success" && strings.TrimSpace(payload.ProviderSessionID) != "" {
 			state.providerSessions[payload.ActorID] = payload.ProviderSessionID
@@ -929,6 +991,20 @@ func (r *runner) reduceEvent(event eventlog.Event) error {
 			return errors.New("session has more than one result.produced event")
 		}
 		state.resultValidation = payload.ValidationOutcome
+		return nil
+	case eventlog.CleanupBlockClearedPayload:
+		delete(state.providerCleanupFailed, payload.ActorID)
+		delete(state.providerCleanupPGIDs, payload.ActorID)
+		if state.active != nil && state.active.ActorID == payload.ActorID {
+			for _, attempt := range state.active.Attempts {
+				if attempt.CleanupFailed {
+					attempt.CleanupCleared = true
+				}
+			}
+		}
+		if state.terminal != nil && state.terminal.Status == statusFailed && state.terminal.StopReason == stopProviderFailed {
+			state.terminal = nil
+		}
 		return nil
 	case eventlog.SessionFinishedPayload:
 		if state.terminal != nil {
@@ -1185,7 +1261,7 @@ func (r *runner) dialogueStopReason() string {
 		return ""
 	}
 	reason := ""
-	if hasCompletionMarkers(r.sess.Plan, r.state.conversation) ||
+	if hasCompletionMarkers(r.sess.Plan, r.state.conversation, r.state.ledger) ||
 		hasConverged(r.state.conversation, r.state.ledger) {
 		reason = stopConverged
 	}
@@ -1226,6 +1302,9 @@ func (r *runner) serviceActiveTurn() error {
 	if failed := turn.latest("failed"); failed != nil {
 		if r.state.providerCleanupFailed[turn.ActorID] {
 			return &executionFailure{reason: stopProviderFailed, cause: cleanupFailureError(turn.ActorID)}
+		}
+		if failed.CleanupCleared && failed.Failure == nil {
+			return r.callActiveAttempt(turn, len(turn.Attempts)+1)
 		}
 		if failed.Failure != nil && r.shouldRetry(failed.Failure, failed.Attempt) {
 			if err := r.waitForRetry(failed.Attempt); err != nil {
@@ -1341,10 +1420,20 @@ func (r *runner) callActiveAttempt(turn *turnState, attemptNumber int) error {
 	if err := r.append(eventlog.AttemptStartedPayload{ActorID: actor.ID, Attempt: attemptNumber}); err != nil {
 		return err
 	}
+	var observedPGID atomic.Int64
 	result, callErr := backend.RunTurn(r.ctx, r.promptFor(actor, turn.Round, turn.Role, resumePrompt), provider.TurnOptions{
 		TimeoutSeconds:      r.sess.Plan.Timeouts.TurnSeconds,
 		StallTimeoutSeconds: r.sess.Plan.Timeouts.StallSeconds,
+		OnProcessGroup: func(pgid int) {
+			if pgid > 0 {
+				observedPGID.Store(int64(pgid))
+			}
+		},
 	})
+	processGroupID := result.ProcessGroupID
+	if processGroupID <= 0 {
+		processGroupID = int(observedPGID.Load())
+	}
 	if err := r.ctx.Err(); err != nil && !result.CleanupFailed {
 		return err
 	}
@@ -1355,13 +1444,14 @@ func (r *runner) callActiveAttempt(turn *turnState, attemptNumber int) error {
 	providerOutcome := providerOutcomeForAttempt(actor.Backend, result, callErr)
 	if callErr == nil {
 		if err := r.append(eventlog.AttemptFinishedPayload{
-			ActorID:           actor.ID,
-			Attempt:           attemptNumber,
-			Outcome:           "success",
-			ProviderOutcome:   providerOutcome,
-			ProviderSessionID: providerSessionID(backend),
-			CleanupFailed:     result.CleanupFailed,
-			Content:           ref,
+			ActorID:                actor.ID,
+			Attempt:                attemptNumber,
+			Outcome:                "success",
+			ProviderOutcome:        providerOutcome,
+			ProviderSessionID:      providerSessionID(backend),
+			ProviderProcessGroupID: processGroupID,
+			CleanupFailed:          result.CleanupFailed,
+			Content:                ref,
 		}); err != nil {
 			return err
 		}
@@ -1381,7 +1471,8 @@ func (r *runner) callActiveAttempt(turn *turnState, attemptNumber int) error {
 	if result.CleanupFailed {
 		if err := r.append(eventlog.AttemptFinishedPayload{
 			ActorID: actor.ID, Attempt: attemptNumber, Outcome: "failed",
-			ProviderOutcome: providerOutcome, CleanupFailed: true, Content: ref,
+			ProviderOutcome: providerOutcome, ProviderProcessGroupID: processGroupID,
+			CleanupFailed: true, Content: ref,
 		}); err != nil {
 			return err
 		}
@@ -1405,11 +1496,12 @@ func (r *runner) callActiveAttempt(turn *turnState, attemptNumber int) error {
 		return nil
 	}
 	return r.append(eventlog.AttemptFinishedPayload{
-		ActorID:         actor.ID,
-		Attempt:         attemptNumber,
-		Outcome:         "failed",
-		ProviderOutcome: providerOutcome,
-		Content:         ref,
+		ActorID:                actor.ID,
+		Attempt:                attemptNumber,
+		Outcome:                "failed",
+		ProviderOutcome:        providerOutcome,
+		ProviderProcessGroupID: processGroupID,
+		Content:                ref,
 	})
 }
 
@@ -2033,11 +2125,9 @@ func (r *runner) promptFor(actor session.Actor, round int, role eventlog.Role, r
 		builder.WriteString("\nInputs:\n")
 		builder.WriteString(material)
 	}
-	if r.sess.Plan.Investigation != session.InvestigationContextOnly {
-		if transcript := r.transcriptText(); transcript != "" {
-			builder.WriteString("\nConversation:\n")
-			builder.WriteString(transcript)
-		}
+	if transcript := r.transcriptText(); transcript != "" {
+		builder.WriteString("\nConversation:\n")
+		builder.WriteString(transcript)
 	}
 	if len(r.state.childResults) > 0 {
 		builder.WriteString("\nChild results:\n")
@@ -2066,7 +2156,7 @@ func (r *runner) promptFor(actor session.Actor, round int, role eventlog.Role, r
 	if role == eventlog.ParticipantRole {
 		builder.WriteString("\nOutput only your contribution. Do not include working notes, planning, or a preface.\n")
 		if shouldPromptForCompletionMarker(r.sess.Plan) {
-			fmt.Fprintf(&builder, "If you have nothing further to contest, include this exact standalone line: %s\n", completionMarker)
+			fmt.Fprintf(&builder, "If you have nothing further to contest, include your contribution along with this exact standalone line: %s\n", completionMarker)
 		}
 	}
 	return builder.String()
@@ -2207,7 +2297,10 @@ func hasConverged(turns []conversationTurn, ledger ledger) bool {
 	return counts.Contested == 0 && (counts.Settled > 0 || counts.Withdrawn > 0)
 }
 
-func hasCompletionMarkers(value session.Plan, turns []conversationTurn) bool {
+func hasCompletionMarkers(value session.Plan, turns []conversationTurn, current ledger) bool {
+	if current.counts().Contested != 0 {
+		return false
+	}
 	firstSlot, err := relayplan.ParticipantActorForTurn(value, 1)
 	if err != nil {
 		return false
@@ -2220,7 +2313,14 @@ func hasCompletionMarkers(value session.Plan, turns []conversationTurn) bool {
 	for _, turn := range turns {
 		latest[turn.ActorID] = turn.Text
 	}
-	return strings.Contains(latest[firstSlot], completionMarker) && strings.Contains(latest[secondSlot], completionMarker)
+	return turnHasCompletionMarker(latest[firstSlot]) && turnHasCompletionMarker(latest[secondSlot])
+}
+
+func turnHasCompletionMarker(text string) bool {
+	if !strings.Contains(text, completionMarker) {
+		return false
+	}
+	return strings.TrimSpace(strings.ReplaceAll(text, completionMarker, "")) != ""
 }
 
 func hasNoLedgerSignal(turns []conversationTurn, ledger ledger) bool {

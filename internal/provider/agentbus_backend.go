@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/charlesnpx/agentbus/engine/adapter/agycli"
 	"github.com/charlesnpx/agentbus/engine/adapter/claudecli"
 	"github.com/charlesnpx/agentbus/engine/adapter/codexcli"
+	"github.com/pelletier/go-toml/v2"
 )
 
 var newEmbeddedAgyEngine = func(options agycli.Options) engine.Backend {
@@ -42,19 +44,20 @@ var embeddedClaudeDefaultStallTimeout = time.Duration(claudeDefaultStallTimeoutS
 // persisted slot interface. The engine owns process supervision; this wrapper
 // owns only the runner-visible session state and per-slot environment overlay.
 type embeddedBackend struct {
-	engineBackend engine.Backend
-	backendName   string
-	sessionRoot   string
-	slotID        string
-	label         string
-	cwd           string
-	profileID     string
-	model         string
-	effort        string
-	sessionID     string
-	started       bool
-	session       engine.Session
-	cleanupFailed bool
+	engineBackend  engine.Backend
+	backendName    string
+	sessionRoot    string
+	slotID         string
+	label          string
+	cwd            string
+	profileID      string
+	model          string
+	effort         string
+	sessionID      string
+	started        bool
+	session        engine.Session
+	cleanupFailed  bool
+	processGroupID atomic.Int64
 
 	codexHome      string
 	codexHomeReady bool
@@ -185,7 +188,22 @@ func (b *embeddedBackend) RunTurn(ctx context.Context, prompt string, options Tu
 		stallTimeoutSeconds = claudeDefaultStallTimeoutSeconds
 		watchdogTimeout = embeddedClaudeDefaultStallTimeout
 	}
-	result, final, err := runEmbeddedTurnWithWatchdogTimeout(ctx, b.session, b.backendName, b.label, prompt, options.TimeoutSeconds, stallTimeoutSeconds, watchdogTimeout)
+	b.processGroupID.Store(0)
+	result, final, err := runEmbeddedTurnWithProcessGroup(ctx, b.session, b.backendName, b.label, prompt, options.TimeoutSeconds, stallTimeoutSeconds, watchdogTimeout, func(pgid int) {
+		if pgid > 0 {
+			b.processGroupID.Store(int64(pgid))
+		}
+		if options.OnProcessGroup != nil {
+			options.OnProcessGroup(pgid)
+		}
+	})
+	if result.ProcessGroupID <= 0 {
+		if cached := int(b.processGroupID.Load()); cached > 0 {
+			result.ProcessGroupID = cached
+		}
+	} else {
+		b.processGroupID.Store(int64(result.ProcessGroupID))
+	}
 	if final != nil && final.TimedOut && result.Content == "" && !result.Recovered {
 		var backendErr BackendRunError
 		if errors.As(err, &backendErr) && backendErr.Detail == embeddedTurnFailureDetail(final) {
@@ -208,6 +226,7 @@ func (b *embeddedBackend) RunTurn(ctx context.Context, prompt string, options Tu
 	}
 	if err != nil || result.Stalled || (final != nil && (final.ExecutionFailed || final.TimedOut || final.Canceled || final.CleanupFailed)) {
 		b.session = nil
+		b.processGroupID.Store(0)
 	}
 	return result, err
 }
@@ -457,20 +476,129 @@ func (b *embeddedBackend) ensureCodexHome() error {
 	if err := os.MkdirAll(b.codexHome, 0o755); err != nil {
 		return err
 	}
-	realCodexHome, err := os.UserHomeDir()
-	if err == nil {
-		realCodexHome = filepath.Join(realCodexHome, ".codex")
-		for _, name := range []string{"auth.json", "config.toml"} {
-			src := filepath.Join(realCodexHome, name)
-			dst := filepath.Join(b.codexHome, name)
-			if _, err := os.Stat(src); err == nil {
-				if _, err := os.Lstat(dst); os.IsNotExist(err) {
-					_ = os.Symlink(src, dst)
+	realCodexHome, err := resolveRealCodexHome()
+	if err != nil {
+		return err
+	}
+	if realCodexHome != "" {
+		authSrc := filepath.Join(realCodexHome, "auth.json")
+		authDst := filepath.Join(b.codexHome, "auth.json")
+		authDstAbs, err := filepath.Abs(authDst)
+		if err != nil {
+			return fmt.Errorf("resolve codex auth.json path: %w", err)
+		}
+		if authSrc != authDstAbs {
+			if _, err := os.Stat(authSrc); err == nil {
+				info, lstatErr := os.Lstat(authDst)
+				switch {
+				case os.IsNotExist(lstatErr):
+					if err := os.Symlink(authSrc, authDst); err != nil && !os.IsExist(err) {
+						return fmt.Errorf("symlink codex auth.json: %w", err)
+					}
+				case lstatErr != nil:
+					return fmt.Errorf("inspect codex auth.json: %w", lstatErr)
+				case info.Mode()&os.ModeSymlink != 0:
+					if _, statErr := os.Stat(authDst); os.IsNotExist(statErr) {
+						if err := os.Remove(authDst); err != nil && !os.IsNotExist(err) {
+							return fmt.Errorf("remove dangling codex auth.json symlink: %w", err)
+						}
+						if err := os.Symlink(authSrc, authDst); err != nil && !os.IsExist(err) {
+							return fmt.Errorf("symlink codex auth.json: %w", err)
+						}
+					} else if statErr != nil {
+						return fmt.Errorf("stat codex auth.json symlink: %w", statErr)
+					}
 				}
+			} else if !os.IsNotExist(err) {
+				return fmt.Errorf("inspect source codex auth.json: %w", err)
 			}
 		}
 	}
+	var rawConfig []byte
+	if realCodexHome != "" {
+		configSrc := filepath.Join(realCodexHome, "config.toml")
+		data, err := os.ReadFile(configSrc)
+		if err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("read codex config.toml: %w", err)
+		}
+		rawConfig = data
+	}
+	sanitized, err := sanitizeCodexConfig(rawConfig)
+	if err != nil {
+		return fmt.Errorf("sanitize codex config.toml: %w", err)
+	}
+	if err := writeFileAtomically(filepath.Join(b.codexHome, "config.toml"), sanitized, 0o600); err != nil {
+		return fmt.Errorf("write codex config.toml: %w", err)
+	}
 	b.codexHomeReady = true
+	return nil
+}
+
+func resolveRealCodexHome() (string, error) {
+	candidate := strings.TrimSpace(os.Getenv("CODEX_HOME"))
+	if candidate == "" {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return "", nil
+		}
+		candidate = filepath.Join(home, ".codex")
+	}
+	absPath, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", fmt.Errorf("resolve CODEX_HOME: %w", err)
+	}
+	return absPath, nil
+}
+
+func sanitizeCodexConfig(raw []byte) ([]byte, error) {
+	var config map[string]any
+	if len(raw) > 0 {
+		if err := toml.Unmarshal(raw, &config); err != nil {
+			return nil, err
+		}
+	}
+	if config == nil {
+		config = map[string]any{}
+	}
+	delete(config, "model")
+	delete(config, "model_provider")
+	delete(config, "model_reasoning_effort")
+	features, ok := config["features"].(map[string]any)
+	if !ok || features == nil {
+		features = map[string]any{}
+	}
+	features["multi_agent"] = false
+	config["features"] = features
+	return toml.Marshal(config)
+}
+
+func writeFileAtomically(dst string, data []byte, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(dst), "config.toml.tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		return err
+	}
+	cleanup = false
 	return nil
 }
 
