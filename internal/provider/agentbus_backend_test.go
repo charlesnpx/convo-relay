@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/charlesnpx/agentbus/engine"
 	"github.com/charlesnpx/agentbus/engine/adapter/agycli"
 	"github.com/charlesnpx/agentbus/engine/adapter/codexcli"
+	"github.com/pelletier/go-toml/v2"
 )
 
 type fakeEmbeddedEngineBackend struct {
@@ -691,5 +693,154 @@ func TestEmbeddedTurnReturnsContextCancellation(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("turn did not return after cancellation")
+	}
+}
+
+func TestEmbeddedCodexEnsureHomeSymlinksAuthAndSanitizesConfig(t *testing.T) {
+	realCodexHome := t.TempDir()
+	t.Setenv("CODEX_HOME", realCodexHome)
+
+	authPath := filepath.Join(realCodexHome, "auth.json")
+	if err := os.WriteFile(authPath, []byte(`{"token":"abc"}`), 0o600); err != nil {
+		t.Fatalf("write auth.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(realCodexHome, "history.jsonl"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("write history.jsonl: %v", err)
+	}
+	originalConfig := strings.Join([]string{
+		`model = "gpt-5.4"`,
+		`model_provider = "custom"`,
+		`model_reasoning_effort = "high"`,
+		`approval_policy = "never"`,
+		``,
+		`[features]`,
+		`multi_agent = true`,
+		`shell_snapshot = true`,
+		``,
+		`[profiles.review]`,
+		`model = "o3"`,
+		``,
+	}, "\n")
+	realConfigPath := filepath.Join(realCodexHome, "config.toml")
+	if err := os.WriteFile(realConfigPath, []byte(originalConfig), 0o600); err != nil {
+		t.Fatalf("write config.toml: %v", err)
+	}
+
+	sessionRoot := t.TempDir()
+	backend := newEmbeddedBackend("codex", sessionRoot, "slot_0", "Codex", "/workspace", SlotConfig{}, &fakeEmbeddedEngineBackend{name: "codex"})
+	if err := os.MkdirAll(backend.codexHome, 0o755); err != nil {
+		t.Fatalf("mkdir codex home: %v", err)
+	}
+	dstConfigPath := filepath.Join(backend.codexHome, "config.toml")
+	if err := os.Symlink(realConfigPath, dstConfigPath); err != nil {
+		t.Fatalf("seed legacy config symlink: %v", err)
+	}
+
+	if err := backend.ensureCodexHome(); err != nil {
+		t.Fatalf("ensureCodexHome: %v", err)
+	}
+
+	authDst := filepath.Join(backend.codexHome, "auth.json")
+	authInfo, err := os.Lstat(authDst)
+	if err != nil {
+		t.Fatalf("lstat auth.json: %v", err)
+	}
+	if authInfo.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("auth.json mode = %v, want symlink", authInfo.Mode())
+	}
+	authTarget, err := os.Readlink(authDst)
+	if err != nil || authTarget != authPath {
+		t.Fatalf("auth.json link = %q (%v), want %q", authTarget, err, authPath)
+	}
+	if _, err := os.Lstat(filepath.Join(backend.codexHome, "history.jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected history.jsonl in isolated codex home: %v", err)
+	}
+
+	cfgInfo, err := os.Lstat(dstConfigPath)
+	if err != nil {
+		t.Fatalf("lstat config.toml: %v", err)
+	}
+	if cfgInfo.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("config.toml mode = %v, want regular file", cfgInfo.Mode())
+	}
+	gotRaw, err := os.ReadFile(dstConfigPath)
+	if err != nil {
+		t.Fatalf("read sanitized config.toml: %v", err)
+	}
+	var parsed map[string]any
+	if err := toml.Unmarshal(gotRaw, &parsed); err != nil {
+		t.Fatalf("unmarshal sanitized config.toml: %v", err)
+	}
+	for _, removed := range []string{"model", "model_provider", "model_reasoning_effort"} {
+		if _, exists := parsed[removed]; exists {
+			t.Fatalf("sanitized config retained top-level %q: %#v", removed, parsed)
+		}
+	}
+	if parsed["approval_policy"] != "never" {
+		t.Fatalf("approval_policy = %#v, want never", parsed["approval_policy"])
+	}
+	features, ok := parsed["features"].(map[string]any)
+	if !ok {
+		t.Fatalf("features = %#v, want table", parsed["features"])
+	}
+	if features["multi_agent"] != false || features["shell_snapshot"] != true {
+		t.Fatalf("features = %#v", features)
+	}
+	profiles, ok := parsed["profiles"].(map[string]any)
+	if !ok {
+		t.Fatalf("profiles = %#v, want table", parsed["profiles"])
+	}
+	review, ok := profiles["review"].(map[string]any)
+	if !ok || review["model"] != "o3" {
+		t.Fatalf("profiles.review = %#v, want model=o3", profiles["review"])
+	}
+
+	realAfter, err := os.ReadFile(realConfigPath)
+	if err != nil {
+		t.Fatalf("read real config.toml: %v", err)
+	}
+	if string(realAfter) != originalConfig {
+		t.Fatalf("real user config.toml was modified")
+	}
+}
+
+func TestEmbeddedCodexEnsureHomeWithoutUserConfigDisablesMultiAgent(t *testing.T) {
+	t.Setenv("CODEX_HOME", "")
+	t.Setenv("HOME", t.TempDir())
+
+	backend := newEmbeddedBackend("codex", t.TempDir(), "slot_0", "Codex", "/workspace", SlotConfig{}, &fakeEmbeddedEngineBackend{name: "codex"})
+	if err := backend.ensureCodexHome(); err != nil {
+		t.Fatalf("ensureCodexHome: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(backend.codexHome, "auth.json")); !os.IsNotExist(err) {
+		t.Fatalf("auth.json = %v, want not exist", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(backend.codexHome, "config.toml"))
+	if err != nil {
+		t.Fatalf("read config.toml: %v", err)
+	}
+	var parsed map[string]any
+	if err := toml.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("unmarshal config.toml: %v", err)
+	}
+	features, ok := parsed["features"].(map[string]any)
+	if !ok || features["multi_agent"] != false {
+		t.Fatalf("features = %#v, want multi_agent=false", parsed["features"])
+	}
+}
+
+func TestEmbeddedCodexEnsureHomeReturnsErrorOnInvalidConfig(t *testing.T) {
+	realCodexHome := t.TempDir()
+	t.Setenv("CODEX_HOME", realCodexHome)
+	if err := os.WriteFile(filepath.Join(realCodexHome, "config.toml"), []byte("model = [broken\n"), 0o600); err != nil {
+		t.Fatalf("write invalid config.toml: %v", err)
+	}
+
+	backend := newEmbeddedBackend("codex", t.TempDir(), "slot_0", "Codex", "/workspace", SlotConfig{}, &fakeEmbeddedEngineBackend{name: "codex"})
+	if err := backend.ensureCodexHome(); err == nil {
+		t.Fatal("ensureCodexHome succeeded on invalid TOML, want error")
+	}
+	if backend.codexHomeReady {
+		t.Fatal("codexHomeReady = true after error, want false")
 	}
 }

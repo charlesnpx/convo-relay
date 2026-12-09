@@ -1185,7 +1185,7 @@ func (r *runner) dialogueStopReason() string {
 		return ""
 	}
 	reason := ""
-	if hasCompletionMarkers(r.sess.Plan, r.state.conversation) ||
+	if hasCompletionMarkers(r.sess.Plan, r.state.conversation, r.state.ledger) ||
 		hasConverged(r.state.conversation, r.state.ledger) {
 		reason = stopConverged
 	}
@@ -2033,11 +2033,9 @@ func (r *runner) promptFor(actor session.Actor, round int, role eventlog.Role, r
 		builder.WriteString("\nInputs:\n")
 		builder.WriteString(material)
 	}
-	if r.sess.Plan.Investigation != session.InvestigationContextOnly {
-		if transcript := r.transcriptText(); transcript != "" {
-			builder.WriteString("\nConversation:\n")
-			builder.WriteString(transcript)
-		}
+	if transcript := r.transcriptText(); transcript != "" {
+		builder.WriteString("\nConversation:\n")
+		builder.WriteString(transcript)
 	}
 	if len(r.state.childResults) > 0 {
 		builder.WriteString("\nChild results:\n")
@@ -2066,7 +2064,7 @@ func (r *runner) promptFor(actor session.Actor, round int, role eventlog.Role, r
 	if role == eventlog.ParticipantRole {
 		builder.WriteString("\nOutput only your contribution. Do not include working notes, planning, or a preface.\n")
 		if shouldPromptForCompletionMarker(r.sess.Plan) {
-			fmt.Fprintf(&builder, "If you have nothing further to contest, include this exact standalone line: %s\n", completionMarker)
+			fmt.Fprintf(&builder, "If you have nothing further to contest, include your contribution along with this exact standalone line: %s\n", completionMarker)
 		}
 	}
 	return builder.String()
@@ -2207,7 +2205,10 @@ func hasConverged(turns []conversationTurn, ledger ledger) bool {
 	return counts.Contested == 0 && (counts.Settled > 0 || counts.Withdrawn > 0)
 }
 
-func hasCompletionMarkers(value session.Plan, turns []conversationTurn) bool {
+func hasCompletionMarkers(value session.Plan, turns []conversationTurn, current ledger) bool {
+	if current.counts().Contested != 0 {
+		return false
+	}
 	firstSlot, err := relayplan.ParticipantActorForTurn(value, 1)
 	if err != nil {
 		return false
@@ -2220,7 +2221,14 @@ func hasCompletionMarkers(value session.Plan, turns []conversationTurn) bool {
 	for _, turn := range turns {
 		latest[turn.ActorID] = turn.Text
 	}
-	return strings.Contains(latest[firstSlot], completionMarker) && strings.Contains(latest[secondSlot], completionMarker)
+	return turnHasCompletionMarker(latest[firstSlot]) && turnHasCompletionMarker(latest[secondSlot])
+}
+
+func turnHasCompletionMarker(text string) bool {
+	if !strings.Contains(text, completionMarker) {
+		return false
+	}
+	return strings.TrimSpace(strings.ReplaceAll(text, completionMarker, "")) != ""
 }
 
 func hasNoLedgerSignal(turns []conversationTurn, ledger ledger) bool {

@@ -138,10 +138,20 @@ func TestDialogueStopsConvergedAndNoLedgerSignal(t *testing.T) {
 			name: "converged_completion_markers",
 			responses: []fakeResponse{
 				{content: "opening"}, {content: "response"},
-				{content: completionMarker}, {content: completionMarker},
+				{content: "settled summary\n" + completionMarker}, {content: "confirmed summary\n" + completionMarker},
 			},
 			wantTurns:  4,
 			stopReason: stopConverged,
+		},
+		{
+			name: "marker_only_turns_do_not_converge",
+			responses: []fakeResponse{
+				{content: "opening"}, {content: "response"},
+				{content: completionMarker}, {content: completionMarker},
+				{content: "  \n" + completionMarker + "\n"}, {content: completionMarker},
+			},
+			wantTurns:  6,
+			stopReason: stopCompleted,
 		},
 		{
 			name: "stalled_no_ledger_signal",
@@ -228,24 +238,46 @@ func TestDialogueCompletionMarkerRequiresBothLatestSlots(t *testing.T) {
 		mode               string
 		alphaResponses     []string
 		betaResponses      []string
+		facilitatorLedgers []string
 		wantFinishedTurns  int
 		wantStopReason     string
 		wantOpeningIgnored bool
 	}{
 		{
-			name:               "both slots stop despite contested ledger",
-			mode:               session.ModeSteelman,
-			alphaResponses:     []string{completionMarker, "still considering", "still considering"},
-			betaResponses:      []string{completionMarker, "still considering", "still considering"},
+			name:           "contested ledger blocks completion markers",
+			mode:           session.ModeSteelman,
+			alphaResponses: []string{"agreed\n" + completionMarker, "still considering", "still considering"},
+			betaResponses:  []string{"agreed\n" + completionMarker, "still considering", "still considering"},
+			facilitatorLedgers: []string{
+				`{"settled":[],"contested":["opening claim"],"withdrawn":[]}`,
+				`{"settled":[],"contested":["unresolved claim"],"withdrawn":[]}`,
+			},
+			wantFinishedTurns:  12,
+			wantStopReason:     stopCompleted,
+			wantOpeningIgnored: true,
+		},
+		{
+			name:           "clean ledger converges with both slots",
+			mode:           session.ModeSteelman,
+			alphaResponses: []string{"agreed\n" + completionMarker, "still considering", "still considering"},
+			betaResponses:  []string{"agreed\n" + completionMarker, "still considering", "still considering"},
+			facilitatorLedgers: []string{
+				`{"settled":[],"contested":["opening claim"],"withdrawn":[]}`,
+				`{"settled":[],"contested":[],"withdrawn":[]}`,
+			},
 			wantFinishedTurns:  4,
 			wantStopReason:     stopConverged,
 			wantOpeningIgnored: true,
 		},
 		{
-			name:              "one slot marker does not stop",
-			mode:              session.ModeCooperative,
-			alphaResponses:    []string{completionMarker, "still considering", "still considering"},
-			betaResponses:     []string{"still considering", "still considering", "still considering"},
+			name:           "one slot marker does not stop",
+			mode:           session.ModeCooperative,
+			alphaResponses: []string{"agreed\n" + completionMarker, "agreed\n" + completionMarker, "agreed\n" + completionMarker},
+			betaResponses:  []string{"still considering", "still considering", "still considering"},
+			facilitatorLedgers: []string{
+				`{"settled":[],"contested":["opening claim"],"withdrawn":[]}`,
+				`{"settled":[],"contested":[],"withdrawn":[]}`,
+			},
 			wantFinishedTurns: 12,
 			wantStopReason:    stopCompleted,
 		},
@@ -259,9 +291,9 @@ func TestDialogueCompletionMarkerRequiresBothLatestSlots(t *testing.T) {
 			plan.Facilitator = &session.Facilitator{Actor: "facilitator", Cadence: 1}
 			alpha := &fakeBackend{name: "codex", slotID: "alpha", responses: makeResponses(test.alphaResponses)}
 			beta := &fakeBackend{name: "codex", slotID: "beta", responses: makeResponses(test.betaResponses)}
-			facilitatorResponses := []fakeResponse{{content: `{"settled":[],"contested":["opening claim"],"withdrawn":[]}`}}
+			facilitatorResponses := []fakeResponse{{content: test.facilitatorLedgers[0]}}
 			for range 5 {
-				facilitatorResponses = append(facilitatorResponses, fakeResponse{content: `{"settled":[],"contested":["unresolved claim"],"withdrawn":[]}`})
+				facilitatorResponses = append(facilitatorResponses, fakeResponse{content: test.facilitatorLedgers[1]})
 			}
 			facilitator := &fakeBackend{name: "codex", slotID: "facilitator", responses: facilitatorResponses}
 			sess := createSession(t, plan)
@@ -280,6 +312,20 @@ func TestDialogueCompletionMarkerRequiresBothLatestSlots(t *testing.T) {
 				t.Fatalf("round-1 opening claim remained contested in the next facilitator prompt: %q", facilitator.prompts[1])
 			}
 		})
+	}
+}
+
+func TestContextOnlyPromptIncludesConversationTranscript(t *testing.T) {
+	plan := dialoguePlan(2)
+	plan.Investigation = session.InvestigationContextOnly
+	alpha := &fakeBackend{name: "codex", slotID: "alpha", responses: []fakeResponse{{content: "first contribution"}}}
+	beta := &fakeBackend{name: "codex", slotID: "beta", responses: []fakeResponse{{content: "second contribution"}}}
+	sess := createSession(t, plan)
+	if _, err := Run(context.Background(), sess, testDeps(map[string]*fakeBackend{"alpha": alpha, "beta": beta})); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(beta.prompts) != 1 || !strings.Contains(beta.prompts[0], "\nConversation:\nalpha: first contribution\n") {
+		t.Fatalf("context_only prompt omitted conversation transcript: %q", beta.prompts)
 	}
 }
 
@@ -339,8 +385,8 @@ func makeResponses(contents []string) []fakeResponse {
 func TestResumeTurnBudgetGrantRequiresPostGrantDialogueEvidence(t *testing.T) {
 	plan := dialoguePlan(6)
 	plan.Schedule.StopOnConvergence = true
-	alpha := &fakeBackend{name: "codex", slotID: "alpha", responses: []fakeResponse{{content: "opening"}, {content: completionMarker}, {content: completionMarker}}}
-	beta := &fakeBackend{name: "codex", slotID: "beta", responses: []fakeResponse{{content: "response"}, {content: completionMarker}}}
+	alpha := &fakeBackend{name: "codex", slotID: "alpha", responses: []fakeResponse{{content: "opening"}, {content: "agreed\n" + completionMarker}, {content: "reconfirmed\n" + completionMarker}}}
+	beta := &fakeBackend{name: "codex", slotID: "beta", responses: []fakeResponse{{content: "response"}, {content: "confirmed\n" + completionMarker}}}
 	sess := createSession(t, plan)
 	deps := testDeps(map[string]*fakeBackend{"alpha": alpha, "beta": beta})
 

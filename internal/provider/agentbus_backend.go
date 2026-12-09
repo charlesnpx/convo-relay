@@ -16,6 +16,7 @@ import (
 	"github.com/charlesnpx/agentbus/engine/adapter/agycli"
 	"github.com/charlesnpx/agentbus/engine/adapter/claudecli"
 	"github.com/charlesnpx/agentbus/engine/adapter/codexcli"
+	"github.com/pelletier/go-toml/v2"
 )
 
 var newEmbeddedAgyEngine = func(options agycli.Options) engine.Backend {
@@ -457,20 +458,104 @@ func (b *embeddedBackend) ensureCodexHome() error {
 	if err := os.MkdirAll(b.codexHome, 0o755); err != nil {
 		return err
 	}
-	realCodexHome, err := os.UserHomeDir()
-	if err == nil {
-		realCodexHome = filepath.Join(realCodexHome, ".codex")
-		for _, name := range []string{"auth.json", "config.toml"} {
-			src := filepath.Join(realCodexHome, name)
-			dst := filepath.Join(b.codexHome, name)
-			if _, err := os.Stat(src); err == nil {
-				if _, err := os.Lstat(dst); os.IsNotExist(err) {
-					_ = os.Symlink(src, dst)
+	realCodexHome := resolveRealCodexHome()
+	if realCodexHome != "" {
+		authSrc := filepath.Join(realCodexHome, "auth.json")
+		authDst := filepath.Join(b.codexHome, "auth.json")
+		if filepath.Clean(authSrc) != filepath.Clean(authDst) {
+			if _, err := os.Stat(authSrc); err == nil {
+				if _, lstatErr := os.Lstat(authDst); os.IsNotExist(lstatErr) {
+					if err := os.Symlink(authSrc, authDst); err != nil && !os.IsExist(err) {
+						return fmt.Errorf("symlink codex auth.json: %w", err)
+					}
+				} else if lstatErr != nil {
+					return fmt.Errorf("inspect codex auth.json: %w", lstatErr)
 				}
+			} else if !os.IsNotExist(err) {
+				return fmt.Errorf("inspect source codex auth.json: %w", err)
 			}
 		}
 	}
+	var rawConfig []byte
+	if realCodexHome != "" {
+		configSrc := filepath.Join(realCodexHome, "config.toml")
+		data, err := os.ReadFile(configSrc)
+		if err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("read codex config.toml: %w", err)
+		}
+		rawConfig = data
+	}
+	sanitized, err := sanitizeCodexConfig(rawConfig)
+	if err != nil {
+		return fmt.Errorf("sanitize codex config.toml: %w", err)
+	}
+	if err := writeFileAtomically(filepath.Join(b.codexHome, "config.toml"), sanitized, 0o600); err != nil {
+		return fmt.Errorf("write codex config.toml: %w", err)
+	}
 	b.codexHomeReady = true
+	return nil
+}
+
+func resolveRealCodexHome() string {
+	if envHome := strings.TrimSpace(os.Getenv("CODEX_HOME")); envHome != "" {
+		return envHome
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".codex")
+}
+
+func sanitizeCodexConfig(raw []byte) ([]byte, error) {
+	var config map[string]any
+	if len(raw) > 0 {
+		if err := toml.Unmarshal(raw, &config); err != nil {
+			return nil, err
+		}
+	}
+	if config == nil {
+		config = map[string]any{}
+	}
+	delete(config, "model")
+	delete(config, "model_provider")
+	delete(config, "model_reasoning_effort")
+	features, ok := config["features"].(map[string]any)
+	if !ok || features == nil {
+		features = map[string]any{}
+	}
+	features["multi_agent"] = false
+	config["features"] = features
+	return toml.Marshal(config)
+}
+
+func writeFileAtomically(dst string, data []byte, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(dst), "config.toml.tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		return err
+	}
+	cleanup = false
 	return nil
 }
 
