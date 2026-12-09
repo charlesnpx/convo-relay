@@ -125,9 +125,10 @@ type v2SuppliedPlanRunOptions struct {
 }
 
 type v2ResumeOptions struct {
-	Prompt         string
-	RequestedTurns int
-	Verbose        bool
+	Prompt            string
+	RequestedTurns    int
+	Verbose           bool
+	ClearCleanupBlock bool
 }
 
 // v2ProposalReport derives proposal state from the graph's one event projection.
@@ -458,7 +459,7 @@ func v2RunOrdinary(ctx context.Context, options v2OrdinaryRunOptions) (map[strin
 	if err != nil {
 		return nil, err
 	}
-	return v2Run(ctx, sess, runtime, materialized.ExecutionCWD, false, "", 0, options.Verbose)
+	return v2Run(ctx, sess, runtime, materialized.ExecutionCWD, false, "", 0, options.Verbose, false)
 }
 
 func v2RunRecipe(ctx context.Context, options v2RecipeRunOptions) (map[string]any, error) {
@@ -523,7 +524,7 @@ func v2RunRecipe(ctx context.Context, options v2RecipeRunOptions) (map[string]an
 	if err != nil {
 		return nil, err
 	}
-	return v2Run(ctx, sess, runtime, materialized.ExecutionCWD, false, "", 0, options.Verbose)
+	return v2Run(ctx, sess, runtime, materialized.ExecutionCWD, false, "", 0, options.Verbose, false)
 }
 
 func v2RunSuppliedPlan(ctx context.Context, options v2SuppliedPlanRunOptions) (map[string]any, error) {
@@ -566,7 +567,7 @@ func v2RunSuppliedPlan(ctx context.Context, options v2SuppliedPlanRunOptions) (m
 	if err != nil {
 		return nil, err
 	}
-	return v2Run(ctx, sess, runtime, materialized.ExecutionCWD, false, "", 0, options.Verbose)
+	return v2Run(ctx, sess, runtime, materialized.ExecutionCWD, false, "", 0, options.Verbose, false)
 }
 
 func readSuppliedPlan(filename string) (session.Plan, error) {
@@ -649,7 +650,7 @@ func v2RunResume(ctx context.Context, sessionDir string, options v2ResumeOptions
 	if err != nil {
 		return nil, err
 	}
-	return v2Run(ctx, sess, runtime, executionCWD, true, options.Prompt, options.RequestedTurns, options.Verbose)
+	return v2Run(ctx, sess, runtime, executionCWD, true, options.Prompt, options.RequestedTurns, options.Verbose, options.ClearCleanupBlock)
 }
 
 func v2WorkspaceMode(mode string) (string, error) {
@@ -866,11 +867,12 @@ func v2PrepareWorkspace(ctx context.Context, sess *session.Session, options v2Wo
 	return workspace.Prepare(ctx, sess, workspace.Options{LaunchCWD: launchCWD, Mode: options.Mode})
 }
 
-func v2Run(ctx context.Context, sess *session.Session, runtime relayv2.Runtime, executionCWD string, resume bool, prompt string, requestedTurns int, verbose bool) (map[string]any, error) {
+func v2Run(ctx context.Context, sess *session.Session, runtime relayv2.Runtime, executionCWD string, resume bool, prompt string, requestedTurns int, verbose bool, clearCleanupBlock bool) (map[string]any, error) {
 	deps := relayv2.NewDeps(runtime, executionCWD)
 	if verbose {
 		deps.ProgressWriter = os.Stderr
 	}
+	deps.ClearCleanupBlock = clearCleanupBlock
 	deps, writer, err := v2PrepareExecution(sess, deps)
 	if err != nil {
 		return nil, err

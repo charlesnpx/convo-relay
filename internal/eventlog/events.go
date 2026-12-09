@@ -23,22 +23,23 @@ const FormatV1 = "relay.event/v1"
 type Type string
 
 const (
-	SessionStarted    Type = "session.started"
-	SessionFinished   Type = "session.finished"
-	TurnBudgetGranted Type = "turn_budget.granted"
-	TurnStarted       Type = "turn.started"
-	TurnFinished      Type = "turn.finished"
-	AttemptStarted    Type = "attempt.started"
-	AttemptFinished   Type = "attempt.finished"
-	ProviderFailed    Type = "provider.failed"
-	ChildRequested    Type = "child.requested"
-	ChildDecided      Type = "child.decided"
-	ChildCompleted    Type = "child.completed"
-	SteeringQueued    Type = "steering.queued"
-	SteeringApplied   Type = "steering.applied"
-	InputIngested     Type = "input.ingested"
-	WorkspacePrepared Type = "workspace.prepared"
-	ResultProduced    Type = "result.produced"
+	SessionStarted      Type = "session.started"
+	SessionFinished     Type = "session.finished"
+	TurnBudgetGranted   Type = "turn_budget.granted"
+	TurnStarted         Type = "turn.started"
+	TurnFinished        Type = "turn.finished"
+	AttemptStarted      Type = "attempt.started"
+	AttemptFinished     Type = "attempt.finished"
+	ProviderFailed      Type = "provider.failed"
+	ChildRequested      Type = "child.requested"
+	ChildDecided        Type = "child.decided"
+	ChildCompleted      Type = "child.completed"
+	SteeringQueued      Type = "steering.queued"
+	SteeringApplied     Type = "steering.applied"
+	InputIngested       Type = "input.ingested"
+	WorkspacePrepared   Type = "workspace.prepared"
+	ResultProduced      Type = "result.produced"
+	CleanupBlockCleared Type = "cleanup_block.cleared"
 )
 
 // Role is deliberately closed: a transcript can be reconstructed without
@@ -163,13 +164,14 @@ func (p AttemptStartedPayload) validate() error {
 }
 
 type AttemptFinishedPayload struct {
-	ActorID           string            `json:"actor_id"`
-	Attempt           int               `json:"attempt"`
-	Outcome           string            `json:"outcome"`
-	ProviderOutcome   string            `json:"provider_outcome"`
-	ProviderSessionID string            `json:"provider_session_id"`
-	CleanupFailed     bool              `json:"cleanup_failed,omitempty"`
-	Content           blobstore.BlobRef `json:"content"`
+	ActorID                string            `json:"actor_id"`
+	Attempt                int               `json:"attempt"`
+	Outcome                string            `json:"outcome"`
+	ProviderOutcome        string            `json:"provider_outcome"`
+	ProviderSessionID      string            `json:"provider_session_id"`
+	ProviderProcessGroupID int               `json:"provider_process_group_id,omitempty"`
+	CleanupFailed          bool              `json:"cleanup_failed,omitempty"`
+	Content                blobstore.BlobRef `json:"content"`
 }
 
 func (AttemptFinishedPayload) eventType() Type { return AttemptFinished }
@@ -185,6 +187,9 @@ func (p AttemptFinishedPayload) validate() error {
 	}
 	if err := validateText("provider_session_id", p.ProviderSessionID); err != nil {
 		return err
+	}
+	if p.ProviderProcessGroupID < 0 {
+		return errors.New("attempt.finished provider_process_group_id must not be negative")
 	}
 	return blobstore.ValidateRef(p.Content)
 }
@@ -409,6 +414,22 @@ func (p ResultProducedPayload) validate() error {
 		return err
 	}
 	return validateToken("validation_outcome", p.ValidationOutcome)
+}
+
+type CleanupBlockClearedPayload struct {
+	ActorID        string `json:"actor_id"`
+	ProcessGroupID int    `json:"process_group_id"`
+}
+
+func (CleanupBlockClearedPayload) eventType() Type { return CleanupBlockCleared }
+func (p CleanupBlockClearedPayload) validate() error {
+	if err := validateToken("actor_id", p.ActorID); err != nil {
+		return err
+	}
+	if p.ProcessGroupID < 1 {
+		return errors.New("cleanup_block.cleared process_group_id must be positive")
+	}
+	return nil
 }
 
 // NewEvent creates an unsequenced event. Writer.Append assigns the contiguous
@@ -699,28 +720,36 @@ func normalizePayload(payload Payload) (Payload, error) {
 			return nil, errors.New("nil result.produced payload")
 		}
 		return *value, nil
+	case CleanupBlockClearedPayload:
+		return value, nil
+	case *CleanupBlockClearedPayload:
+		if value == nil {
+			return nil, errors.New("nil cleanup_block.cleared payload")
+		}
+		return *value, nil
 	default:
 		return nil, fmt.Errorf("unsupported event payload %T", payload)
 	}
 }
 
 var payloadRegistry = map[Type]func() Payload{
-	SessionStarted:    func() Payload { return &SessionStartedPayload{} },
-	SessionFinished:   func() Payload { return &SessionFinishedPayload{} },
-	TurnBudgetGranted: func() Payload { return &TurnBudgetGrantedPayload{} },
-	TurnStarted:       func() Payload { return &TurnStartedPayload{} },
-	TurnFinished:      func() Payload { return &TurnFinishedPayload{} },
-	AttemptStarted:    func() Payload { return &AttemptStartedPayload{} },
-	AttemptFinished:   func() Payload { return &AttemptFinishedPayload{} },
-	ProviderFailed:    func() Payload { return &ProviderFailedPayload{} },
-	ChildRequested:    func() Payload { return &ChildRequestedPayload{} },
-	ChildDecided:      func() Payload { return &ChildDecidedPayload{} },
-	ChildCompleted:    func() Payload { return &ChildCompletedPayload{} },
-	SteeringQueued:    func() Payload { return &SteeringQueuedPayload{} },
-	SteeringApplied:   func() Payload { return &SteeringAppliedPayload{} },
-	InputIngested:     func() Payload { return &InputIngestedPayload{} },
-	WorkspacePrepared: func() Payload { return &WorkspacePreparedPayload{} },
-	ResultProduced:    func() Payload { return &ResultProducedPayload{} },
+	SessionStarted:      func() Payload { return &SessionStartedPayload{} },
+	SessionFinished:     func() Payload { return &SessionFinishedPayload{} },
+	TurnBudgetGranted:   func() Payload { return &TurnBudgetGrantedPayload{} },
+	TurnStarted:         func() Payload { return &TurnStartedPayload{} },
+	TurnFinished:        func() Payload { return &TurnFinishedPayload{} },
+	AttemptStarted:      func() Payload { return &AttemptStartedPayload{} },
+	AttemptFinished:     func() Payload { return &AttemptFinishedPayload{} },
+	ProviderFailed:      func() Payload { return &ProviderFailedPayload{} },
+	ChildRequested:      func() Payload { return &ChildRequestedPayload{} },
+	ChildDecided:        func() Payload { return &ChildDecidedPayload{} },
+	ChildCompleted:      func() Payload { return &ChildCompletedPayload{} },
+	SteeringQueued:      func() Payload { return &SteeringQueuedPayload{} },
+	SteeringApplied:     func() Payload { return &SteeringAppliedPayload{} },
+	InputIngested:       func() Payload { return &InputIngestedPayload{} },
+	WorkspacePrepared:   func() Payload { return &WorkspacePreparedPayload{} },
+	ResultProduced:      func() Payload { return &ResultProducedPayload{} },
+	CleanupBlockCleared: func() Payload { return &CleanupBlockClearedPayload{} },
 }
 
 // UnknownTypeError prevents a newer producer from being silently ignored by

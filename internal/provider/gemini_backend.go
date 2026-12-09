@@ -56,7 +56,7 @@ func (b *geminiBackend) RunTurn(ctx context.Context, prompt string, options Turn
 	if err := b.ensureGeminiHome(); err != nil {
 		return TurnResult{}, err
 	}
-	result, err := runSubprocess(ctx, b.buildCommand(), prompt, b.cwd, b.env(), options.TimeoutSeconds)
+	result, err := runSubprocess(ctx, b.buildCommand(), prompt, b.cwd, b.env(), options.TimeoutSeconds, options.OnProcessGroup)
 	providerResult := newProviderResult("gemini", result)
 	text, sessionRef, structuredError := parseGeminiOutput(result.Stdout)
 	if sessionRef != "" {
@@ -65,10 +65,10 @@ func (b *geminiBackend) RunTurn(ctx context.Context, prompt string, options Turn
 		b.sessionRef = "latest"
 	}
 	if errors.Is(err, context.Canceled) {
-		return TurnResult{}, err
+		return TurnResult{ProcessGroupID: result.ProcessGroupID}, err
 	}
 	if err != nil {
-		return TurnResult{}, err
+		return TurnResult{ProcessGroupID: result.ProcessGroupID}, err
 	}
 	errorDetail := collapseWhitespace(strings.Join([]string{structuredError, result.Stderr}, " "))
 	if result.TimedOut {
@@ -124,6 +124,7 @@ func (b *geminiBackend) RunTurn(ctx context.Context, prompt string, options Turn
 		TimedOut:       providerResult.TimedOut,
 		Stalled:        providerResult.Stalled,
 		Recovered:      providerResult.Recovered,
+		ProcessGroupID: result.ProcessGroupID,
 		ProviderResult: providerResult,
 	}, nil
 }

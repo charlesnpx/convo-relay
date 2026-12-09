@@ -15,6 +15,7 @@ import (
 type TurnOptions struct {
 	TimeoutSeconds      int
 	StallTimeoutSeconds int
+	OnProcessGroup      func(int)
 }
 
 type TurnResult struct {
@@ -23,6 +24,7 @@ type TurnResult struct {
 	Stalled           bool
 	Recovered         bool
 	CleanupFailed     bool
+	ProcessGroupID    int
 	ProviderResult    ProviderResult
 	ProviderResultRef Metadata
 }
@@ -60,10 +62,11 @@ type Backend interface {
 }
 
 type processResult struct {
-	Stdout     string
-	Stderr     string
-	ReturnCode int
-	TimedOut   bool
+	Stdout         string
+	Stderr         string
+	ReturnCode     int
+	TimedOut       bool
+	ProcessGroupID int
 }
 
 var backendLabels = map[string]string{
@@ -131,7 +134,7 @@ func facilitatorBackendAllowed(name string) bool {
 	}
 }
 
-func runSubprocess(ctx context.Context, command []string, prompt string, cwd string, env []string, timeoutSeconds int) (processResult, error) {
+func runSubprocess(ctx context.Context, command []string, prompt string, cwd string, env []string, timeoutSeconds int, onProcessGroup func(int)) (processResult, error) {
 	if len(command) == 0 {
 		return processResult{ReturnCode: -1}, fmt.Errorf("empty command")
 	}
@@ -143,6 +146,7 @@ func runSubprocess(ctx context.Context, command []string, prompt string, cwd str
 	defer cancel()
 
 	cmd := exec.CommandContext(runCtx, command[0], command[1:]...)
+	setCommandProcessGroup(cmd)
 	cmd.Stdin = strings.NewReader(prompt)
 	cmd.Dir = cwd
 	cmd.Env = env
@@ -150,12 +154,20 @@ func runSubprocess(ctx context.Context, command []string, prompt string, cwd str
 	var stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err := cmd.Run()
+	if err := cmd.Start(); err != nil {
+		return processResult{ReturnCode: -1}, err
+	}
+	pgid := commandProcessGroup(cmd)
+	if pgid > 0 && onProcessGroup != nil {
+		onProcessGroup(pgid)
+	}
+	err := cmd.Wait()
 	result := processResult{
-		Stdout:     stdout.String(),
-		Stderr:     stderr.String(),
-		ReturnCode: 0,
-		TimedOut:   errors.Is(runCtx.Err(), context.DeadlineExceeded),
+		Stdout:         stdout.String(),
+		Stderr:         stderr.String(),
+		ReturnCode:     0,
+		TimedOut:       errors.Is(runCtx.Err(), context.DeadlineExceeded),
+		ProcessGroupID: pgid,
 	}
 	if cmd.ProcessState != nil {
 		result.ReturnCode = cmd.ProcessState.ExitCode()

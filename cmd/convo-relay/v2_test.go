@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -8,10 +9,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/charlesnpx/convo-relay/v2/internal/blobstore"
 	"github.com/charlesnpx/convo-relay/v2/internal/eventlog"
 	"github.com/charlesnpx/convo-relay/v2/internal/plan"
 	"github.com/charlesnpx/convo-relay/v2/internal/relayv2"
@@ -289,5 +292,185 @@ exec sleep 30
 	}
 	if _, found, err := v2ReadOwner(sessionDir); err != nil || found {
 		t.Fatalf("owner record left behind after cancel: found=%v err=%v", found, err)
+	}
+}
+
+func TestV2ResumeClearCleanupBlockCLI(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix process group inspection is not supported on Windows")
+	}
+	root := t.TempDir()
+	binary := filepath.Join(root, "convo-relay")
+	build := exec.Command("go", "build", "-o", binary, ".")
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build CLI: %v\n%s", err, output)
+	}
+
+	// Spawn a real child in its own process group so ProcessGroupAlive observes
+	// a genuine live group before retirement and ESRCH afterward.
+	sleeper := exec.Command("python3", "-c", "import os, time; os.setsid(); print(os.getpgrp(), flush=True); time.sleep(30)")
+	sleeperStdout, err := sleeper.StdoutPipe()
+	if err != nil {
+		t.Fatalf("sleeper stdout pipe: %v", err)
+	}
+	if err := sleeper.Start(); err != nil {
+		t.Fatalf("start process-group fixture: %v", err)
+	}
+	t.Cleanup(func() {
+		if sleeper.Process != nil {
+			_ = sleeper.Process.Kill()
+			_ = sleeper.Wait()
+		}
+	})
+	pgidLine, err := bufio.NewReader(sleeperStdout).ReadString('\n')
+	if err != nil {
+		t.Fatalf("read fixture pgid: %v", err)
+	}
+	pgid, err := strconv.Atoi(strings.TrimSpace(pgidLine))
+	if err != nil || pgid <= 0 {
+		t.Fatalf("parse fixture pgid %q: %v", pgidLine, err)
+	}
+
+	planValue, err := plan.FromFlags(plan.Flags{
+		SessionID: "cleanup-cli",
+		Task:      "clear cleanup block via CLI",
+		Agents:    "gemini",
+		Rounds:    1,
+	})
+	if err != nil {
+		t.Fatalf("compile plan: %v", err)
+	}
+	sess, err := session.CreateWithOptions(session.CreateOptions{
+		RelayHome: filepath.Join(root, "sessions"),
+		Prefix:    "cleanup-cli-",
+		Plan:      planValue,
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	settingsPath := filepath.Join(root, "settings.toml")
+	if err := os.WriteFile(settingsPath, nil, 0o600); err != nil {
+		t.Fatalf("write settings: %v", err)
+	}
+	if err := relayv2.SaveRuntime(sess, relayv2.Runtime{SettingsPath: settingsPath}); err != nil {
+		t.Fatalf("save runtime: %v", err)
+	}
+	if _, err := v2PrepareWorkspace(t.Context(), sess, v2WorkspaceOptions{LaunchCWD: root, Mode: "current"}); err != nil {
+		t.Fatalf("prepare workspace: %v", err)
+	}
+	blobs, err := sess.BlobStore(blobstore.Limits{})
+	if err != nil {
+		t.Fatalf("open blobs: %v", err)
+	}
+	ref, err := blobs.PutBytes([]byte("partial"), v2TextMediaType)
+	if err != nil {
+		t.Fatalf("put blob: %v", err)
+	}
+	writer, err := sess.EventWriter(blobs)
+	if err != nil {
+		t.Fatalf("open event writer: %v", err)
+	}
+	now := time.Now().UTC()
+	for idx, payload := range []eventlog.Payload{
+		eventlog.SessionStartedPayload{PlanDigest: sess.Digest, SessionID: sess.Plan.SessionID},
+		eventlog.TurnStartedPayload{ActorID: "slot_0", Round: 1, Role: eventlog.ParticipantRole},
+		eventlog.AttemptStartedPayload{ActorID: "slot_0", Attempt: 1},
+		eventlog.AttemptFinishedPayload{
+			ActorID:                "slot_0",
+			Attempt:                1,
+			Outcome:                "failed",
+			ProviderOutcome:        "failed",
+			ProviderProcessGroupID: pgid,
+			CleanupFailed:          true,
+			Content:                ref,
+		},
+	} {
+		if _, err := writer.Append(eventlog.NewEvent("seed-"+strconv.Itoa(idx+1), now, payload)); err != nil {
+			_ = writer.Close()
+			t.Fatalf("seed event %d: %v", idx+1, err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close seeded writer: %v", err)
+	}
+
+	fakeBin := filepath.Join(root, "bin")
+	if err := os.MkdirAll(fakeBin, 0o700); err != nil {
+		t.Fatalf("mkdir fake bin: %v", err)
+	}
+	fakeGemini := `#!/bin/sh
+printf '{"response":"cleared and resumed"}\n'
+`
+	if err := os.WriteFile(filepath.Join(fakeBin, "gemini"), []byte(fakeGemini), 0o700); err != nil {
+		t.Fatalf("write fake gemini: %v", err)
+	}
+	env := append(os.Environ(), "PATH="+fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	beforeEvents, err := os.ReadFile(filepath.Join(sess.Root, eventlog.EventsFilename))
+	if err != nil {
+		t.Fatalf("read seeded events: %v", err)
+	}
+
+	refused := exec.Command(binary, "resume", "--session-dir", sess.Root, "--clear-cleanup-block", "--json")
+	refused.Env = env
+	refusedOut, refusedErr := refused.CombinedOutput()
+	if refusedErr == nil {
+		t.Fatalf("resume --clear-cleanup-block succeeded while pgid %d was alive:\n%s", pgid, refusedOut)
+	}
+	if !strings.Contains(string(refusedOut), "slot_0") || !strings.Contains(string(refusedOut), strconv.Itoa(pgid)) {
+		t.Fatalf("refusal output = %q, want actor slot_0 and pgid %d", string(refusedOut), pgid)
+	}
+
+	if err := sleeper.Process.Kill(); err != nil {
+		t.Fatalf("kill fixture process: %v", err)
+	}
+	_ = sleeper.Wait()
+
+	cleared := exec.Command(binary, "resume", "--session-dir", sess.Root, "--clear-cleanup-block", "--json")
+	cleared.Env = env
+	var clearedStdout, clearedStderr bytes.Buffer
+	cleared.Stdout = &clearedStdout
+	cleared.Stderr = &clearedStderr
+	if err := cleared.Run(); err != nil {
+		t.Fatalf("resume --clear-cleanup-block after group exit: %v\nstdout:\n%s\nstderr:\n%s", err, clearedStdout.String(), clearedStderr.String())
+	}
+	report := decodeJSONObject(t, clearedStdout.String())
+	if report["status"] != "completed" {
+		t.Fatalf("cleared resume report = %#v", report)
+	}
+	afterEvents, err := os.ReadFile(filepath.Join(sess.Root, eventlog.EventsFilename))
+	if err != nil {
+		t.Fatalf("read events after clear: %v", err)
+	}
+	if !bytes.HasPrefix(afterEvents, beforeEvents) {
+		t.Fatal("events.jsonl was not preserved as append-only")
+	}
+	if !strings.Contains(string(afterEvents), `"type":"cleanup_block.cleared"`) {
+		t.Fatalf("events.jsonl missing cleanup_block.cleared:\n%s", afterEvents)
+	}
+}
+
+func TestControlSteerLockErrorPointsToControlCancel(t *testing.T) {
+	sess := createV2CancelTestSession(t, "steer-locked")
+	lease, err := eventlog.AcquireWriterLease(sess.Root)
+	if err != nil {
+		t.Fatalf("acquire writer lease: %v", err)
+	}
+	defer func() { _ = lease.Release() }()
+
+	binary := filepath.Join(t.TempDir(), "convo-relay")
+	build := exec.Command("go", "build", "-o", binary, ".")
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build CLI: %v\n%s", err, output)
+	}
+	cmd := exec.Command(binary, "control", "steer", "--session-dir", sess.Root, "new direction")
+	output, err := cmd.CombinedOutput()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("locked control steer = %v, output = %s", err, output)
+	}
+	want := "convo-relay control cancel " + sess.Plan.SessionID
+	if !strings.Contains(string(output), want) {
+		t.Fatalf("locked control steer output = %q, want %q", string(output), want)
 	}
 }

@@ -703,3 +703,29 @@ func TestEmbeddedTurnWithoutFinalReturnsBackendError(t *testing.T) {
 		t.Fatalf("warnings = %#v", result.ProviderResult.Warnings)
 	}
 }
+
+func TestEmbeddedTurnRecordsProcessGroupFromOnProcessStart(t *testing.T) {
+	session := &fakeEmbeddedSession{
+		onTurn: func(_ context.Context, input engine.TurnInput) (<-chan engine.Event, error) {
+			if input.OnProcessStart == nil {
+				t.Fatal("OnProcessStart callback was not wired")
+			}
+			input.OnProcessStart(engine.ProcessRef{PID: 7777, PGID: 7777}, 7777)
+			events := make(chan engine.Event, 2)
+			events <- engine.Event{Type: engine.EventResultMessage, Text: "done"}
+			events <- engine.Event{Type: engine.EventTurnFinal, TurnFinal: &engine.TurnFinalObservation{CleanupFailed: true}}
+			close(events)
+			return events, nil
+		},
+	}
+	var callbackPGID int
+	result, final, err := runEmbeddedTurnWithProcessGroup(context.Background(), session, "codex", "Codex", "prompt", 0, 0, 0, func(pgid int) {
+		callbackPGID = pgid
+	})
+	if err != nil {
+		t.Fatalf("run turn: %v", err)
+	}
+	if callbackPGID != 7777 || result.ProcessGroupID != 7777 || final == nil || !final.CleanupFailed {
+		t.Fatalf("pgid callback=%d result=%d final=%#v", callbackPGID, result.ProcessGroupID, final)
+	}
+}

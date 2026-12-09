@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/charlesnpx/agentbus/engine"
@@ -16,16 +17,35 @@ func runEmbeddedTurn(ctx context.Context, session engine.Session, backend string
 }
 
 func runEmbeddedTurnWithWatchdogTimeout(ctx context.Context, session engine.Session, backend string, label string, prompt string, timeoutSeconds int, stallTimeoutSeconds int, watchdogTimeout time.Duration) (TurnResult, *engine.TurnFinalObservation, error) {
+	return runEmbeddedTurnWithProcessGroup(ctx, session, backend, label, prompt, timeoutSeconds, stallTimeoutSeconds, watchdogTimeout, nil)
+}
+
+func runEmbeddedTurnWithProcessGroup(ctx context.Context, session engine.Session, backend string, label string, prompt string, timeoutSeconds int, stallTimeoutSeconds int, watchdogTimeout time.Duration, onProcessGroup func(int)) (TurnResult, *engine.TurnFinalObservation, error) {
+	var observedPGID atomic.Int64
 	events, err := session.Turn(ctx, engine.TurnInput{
 		Prompt:  prompt,
 		Intent:  engine.IntentEdit,
 		Timeout: embeddedTurnTimeout(timeoutSeconds),
+		OnProcessStart: func(ref engine.ProcessRef, pgid int) {
+			resolved := pgid
+			if resolved <= 0 {
+				resolved = ref.PGID
+			}
+			if resolved <= 0 {
+				return
+			}
+			observedPGID.Store(int64(resolved))
+			if onProcessGroup != nil {
+				onProcessGroup(resolved)
+			}
+		},
 	})
 	if err != nil {
+		pgid := int(observedPGID.Load())
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return TurnResult{}, nil, ctxErr
+			return TurnResult{ProcessGroupID: pgid}, nil, ctxErr
 		}
-		return TurnResult{}, nil, err
+		return TurnResult{ProcessGroupID: pgid}, nil, err
 	}
 
 	var agentText strings.Builder
@@ -187,6 +207,7 @@ eventLoop:
 	result := TurnResult{
 		Content:        content,
 		TimedOut:       providerResult.TimedOut,
+		ProcessGroupID: int(observedPGID.Load()),
 		ProviderResult: providerResult,
 	}
 	if stalled {
@@ -222,7 +243,7 @@ eventLoop:
 		if streamDidNotClose || (final != nil && final.CleanupFailed) {
 			return result, final, ctxErr
 		}
-		return TurnResult{}, final, ctxErr
+		return TurnResult{ProcessGroupID: result.ProcessGroupID}, final, ctxErr
 	}
 	if stalled {
 		if hasUsableOutput {

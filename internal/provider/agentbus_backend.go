@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -43,19 +44,20 @@ var embeddedClaudeDefaultStallTimeout = time.Duration(claudeDefaultStallTimeoutS
 // persisted slot interface. The engine owns process supervision; this wrapper
 // owns only the runner-visible session state and per-slot environment overlay.
 type embeddedBackend struct {
-	engineBackend engine.Backend
-	backendName   string
-	sessionRoot   string
-	slotID        string
-	label         string
-	cwd           string
-	profileID     string
-	model         string
-	effort        string
-	sessionID     string
-	started       bool
-	session       engine.Session
-	cleanupFailed bool
+	engineBackend  engine.Backend
+	backendName    string
+	sessionRoot    string
+	slotID         string
+	label          string
+	cwd            string
+	profileID      string
+	model          string
+	effort         string
+	sessionID      string
+	started        bool
+	session        engine.Session
+	cleanupFailed  bool
+	processGroupID atomic.Int64
 
 	codexHome      string
 	codexHomeReady bool
@@ -186,7 +188,21 @@ func (b *embeddedBackend) RunTurn(ctx context.Context, prompt string, options Tu
 		stallTimeoutSeconds = claudeDefaultStallTimeoutSeconds
 		watchdogTimeout = embeddedClaudeDefaultStallTimeout
 	}
-	result, final, err := runEmbeddedTurnWithWatchdogTimeout(ctx, b.session, b.backendName, b.label, prompt, options.TimeoutSeconds, stallTimeoutSeconds, watchdogTimeout)
+	result, final, err := runEmbeddedTurnWithProcessGroup(ctx, b.session, b.backendName, b.label, prompt, options.TimeoutSeconds, stallTimeoutSeconds, watchdogTimeout, func(pgid int) {
+		if pgid > 0 {
+			b.processGroupID.Store(int64(pgid))
+		}
+		if options.OnProcessGroup != nil {
+			options.OnProcessGroup(pgid)
+		}
+	})
+	if result.ProcessGroupID <= 0 {
+		if cached := int(b.processGroupID.Load()); cached > 0 {
+			result.ProcessGroupID = cached
+		}
+	} else {
+		b.processGroupID.Store(int64(result.ProcessGroupID))
+	}
 	if final != nil && final.TimedOut && result.Content == "" && !result.Recovered {
 		var backendErr BackendRunError
 		if errors.As(err, &backendErr) && backendErr.Detail == embeddedTurnFailureDetail(final) {
@@ -209,6 +225,7 @@ func (b *embeddedBackend) RunTurn(ctx context.Context, prompt string, options Tu
 	}
 	if err != nil || result.Stalled || (final != nil && (final.ExecutionFailed || final.TimedOut || final.Canceled || final.CleanupFailed)) {
 		b.session = nil
+		b.processGroupID.Store(0)
 	}
 	return result, err
 }
