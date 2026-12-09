@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -69,28 +70,9 @@ func TestV2CancellationProjectionSeam(t *testing.T) {
 	if !ok || diagnostics["attention_required"] != false {
 		t.Fatalf("live session diagnostics = %#v", health["diagnostics"])
 	}
-	beforeCancel, err := os.ReadFile(filepath.Join(sessionDir, "events.jsonl"))
-	if err != nil {
-		t.Fatalf("read events before control cancel: %v", err)
-	}
 	cancel := env.run(t, "control", "cancel", "--home", env.relayHome, "--json", "cancelled")
-	if cancel.exitCode != 1 || !strings.Contains(cancel.stderr, "interrupt its relay process directly") {
+	if cancel.exitCode != 0 || !strings.Contains(cancel.stdout, `"signal": "SIGINT"`) || !strings.Contains(cancel.stdout, fmt.Sprintf(`"pid": %d`, command.Process.Pid)) {
 		t.Fatalf("control cancel = exit %d stdout=%q stderr=%q", cancel.exitCode, cancel.stdout, cancel.stderr)
-	}
-	steer := env.run(t, "control", "steer", "--home", env.relayHome, "--json", "cancelled", "steer after interruption")
-	const wantLiveSteer = "error: another process holds session cancelled's writer (usually a running relay); interrupt its relay process directly, then queue steering before its next resume\n"
-	if steer.exitCode != 1 || steer.stderr != wantLiveSteer {
-		t.Fatalf("control steer = exit %d stdout=%q stderr=%q, want stderr=%q", steer.exitCode, steer.stdout, steer.stderr, wantLiveSteer)
-	}
-	afterCancel, err := os.ReadFile(filepath.Join(sessionDir, "events.jsonl"))
-	if err != nil {
-		t.Fatalf("read events after control cancel: %v", err)
-	}
-	if !bytes.Equal(afterCancel, beforeCancel) {
-		t.Fatalf("control cancel appended durable state: before=%s after=%s", beforeCancel, afterCancel)
-	}
-	if err := command.Process.Signal(os.Interrupt); err != nil {
-		t.Fatalf("interrupt relay: %v", err)
 	}
 	runErr := command.Wait()
 	if runErr == nil {
