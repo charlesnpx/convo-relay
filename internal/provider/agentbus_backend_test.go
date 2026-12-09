@@ -591,6 +591,37 @@ func TestEmbeddedBackendBlocksAfterCleanupFailure(t *testing.T) {
 	}
 }
 
+func TestEmbeddedBackendResetsProcessGroupIDBetweenTurns(t *testing.T) {
+	root := t.TempDir()
+	turnCount := 0
+	session := &fakeEmbeddedSession{
+		id: "persisted-session",
+		onTurn: func(_ context.Context, input engine.TurnInput) (<-chan engine.Event, error) {
+			turnCount++
+			if turnCount == 1 {
+				input.OnProcessStart(engine.ProcessRef{PID: 7001, PGID: 8001}, 7001)
+			}
+			events := make(chan engine.Event, 2)
+			events <- engine.Event{Type: engine.EventResultMessage, Text: "ok"}
+			events <- engine.Event{Type: engine.EventTurnFinal, TurnFinal: &engine.TurnFinalObservation{}}
+			close(events)
+			return events, nil
+		},
+	}
+	engineBackend := &fakeEmbeddedEngineBackend{name: "codex", startSession: session}
+	backend := newEmbeddedBackend("codex", root, "slot_0", "Codex", "/workspace", SlotConfig{}, engineBackend)
+	backend.codexHomeReady = true
+
+	first, err := backend.RunTurn(context.Background(), "first", TurnOptions{})
+	if err != nil || first.ProcessGroupID != 8001 {
+		t.Fatalf("first turn = %#v, %v; want ProcessGroupID=8001", first, err)
+	}
+	second, err := backend.RunTurn(context.Background(), "second", TurnOptions{})
+	if err != nil || second.ProcessGroupID != 0 {
+		t.Fatalf("second turn = %#v, %v; want ProcessGroupID=0 without reusing first turn pgid", second, err)
+	}
+}
+
 func TestEmbeddedClaudeBackendUsesLegacyDefaultStallWatchdog(t *testing.T) {
 	originalDefault := embeddedClaudeDefaultStallTimeout
 	embeddedClaudeDefaultStallTimeout = 10 * time.Millisecond // Test-only override avoids a five-minute wait.

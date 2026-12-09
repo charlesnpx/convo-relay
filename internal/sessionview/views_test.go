@@ -205,6 +205,42 @@ func TestStatusWithLivenessMarksIdleUnlockedSessionInterruptedWithoutCreatingLoc
 	}
 }
 
+func TestStatusReopensProviderFailedTerminalAfterCleanupBlockCleared(t *testing.T) {
+	root := t.TempDir()
+	events := []eventlog.Event{
+		{Seq: 1, Type: eventlog.SessionFinished, Payload: eventlog.SessionFinishedPayload{Status: "failed", StopReason: "provider_failed"}},
+		{Seq: 2, Type: eventlog.CleanupBlockCleared, Payload: eventlog.CleanupBlockClearedPayload{ActorID: "actor-a", ProcessGroupID: 4242}},
+	}
+	status := Status(viewPlan(), events)
+	if status.Terminal || status.Status != "running" || status.StopReason != "" {
+		t.Fatalf("status after cleanup_block.cleared = %#v, want non-terminal running", status)
+	}
+	lease, err := eventlog.AcquireWriterLease(root)
+	if err != nil {
+		t.Fatalf("acquire writer lease: %v", err)
+	}
+	live := StatusWithLiveness(viewPlan(), events, root)
+	if live.Terminal || live.Status != "running" || live.StopReason != "" {
+		t.Fatalf("live status after cleanup_block.cleared = %#v, want running", live)
+	}
+	if err := lease.Release(); err != nil {
+		t.Fatalf("release writer lease: %v", err)
+	}
+	unlocked := StatusWithLiveness(viewPlan(), events, root)
+	if unlocked.Terminal || unlocked.Status != "interrupted" || unlocked.StopReason != "interrupted" {
+		t.Fatalf("unlocked status after cleanup_block.cleared = %#v, want interrupted", unlocked)
+	}
+
+	completedEvents := []eventlog.Event{
+		{Seq: 1, Type: eventlog.SessionFinished, Payload: eventlog.SessionFinishedPayload{Status: "completed", StopReason: "completed"}},
+		{Seq: 2, Type: eventlog.CleanupBlockCleared, Payload: eventlog.CleanupBlockClearedPayload{ActorID: "actor-a", ProcessGroupID: 4242}},
+	}
+	completed := Status(viewPlan(), completedEvents)
+	if !completed.Terminal || completed.Status != "completed" || completed.StopReason != "completed" {
+		t.Fatalf("completed status after cleanup_block.cleared = %#v, want terminal completed", completed)
+	}
+}
+
 func TestProviderSessionsKeepsLatestSuccessfulSessionAfterFailure(t *testing.T) {
 	content := blobstore.BlobRef{SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Size: 1, MediaType: "text/plain"}
 	events := []eventlog.Event{
