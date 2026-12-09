@@ -127,6 +127,37 @@ func TestParseFlagsSupportsShortValueAfterPositionals(t *testing.T) {
 	}
 }
 
+func TestWarnIgnoredResumeFlagsEmitsSingleWarningLine(t *testing.T) {
+	newResumeFlags := func() *flag.FlagSet {
+		flags := flag.NewFlagSet("resume", flag.ContinueOnError)
+		flags.SetOutput(io.Discard)
+		_ = flags.Int("rounds", 0, "rounds")
+		registerIgnoredResumeFlags(flags)
+		return flags
+	}
+
+	flags := newResumeFlags()
+	if err := parseFlags(flags, []string{"--rounds", "2"}); err != nil {
+		t.Fatalf("parse non-ignored flags: %v", err)
+	}
+	var noWarning bytes.Buffer
+	warnIgnoredResumeFlags(flags, &noWarning)
+	if noWarning.Len() != 0 {
+		t.Fatalf("unexpected warning when no ignored flags set: %q", noWarning.String())
+	}
+
+	flags = newResumeFlags()
+	if err := parseFlags(flags, []string{"--timeout", "30", "--mode", "steelman", "--rounds", "1"}); err != nil {
+		t.Fatalf("parse ignored flags: %v", err)
+	}
+	var warning bytes.Buffer
+	warnIgnoredResumeFlags(flags, &warning)
+	const want = "warning: resume ignores --mode, --timeout; resumed sessions keep their recorded settings\n"
+	if warning.String() != want {
+		t.Fatalf("ignored resume flags warning = %q, want %q", warning.String(), want)
+	}
+}
+
 func TestTopLevelHelpAndPipedRunLaunchOutput(t *testing.T) {
 	tempDir := t.TempDir()
 	binary := filepath.Join(tempDir, "convo-relay")
@@ -148,6 +179,28 @@ func TestTopLevelHelpAndPipedRunLaunchOutput(t *testing.T) {
 			}
 			if !strings.HasPrefix(stdout.String(), "usage:\n") || stderr.Len() != 0 {
 				t.Errorf("convo-relay %s output = stdout %q, stderr %q", argument, stdout.String(), stderr.String())
+			}
+		}
+	})
+
+	t.Run("control help exits successfully", func(t *testing.T) {
+		for _, argument := range []string{"--help", "-h"} {
+			command := exec.Command(binary, "control", argument)
+			var stdout bytes.Buffer
+			var stderr bytes.Buffer
+			command.Stdout = &stdout
+			command.Stderr = &stderr
+			if err := command.Run(); err != nil {
+				t.Errorf("convo-relay control %s exit = %v, stdout=%q stderr=%q", argument, err, stdout.String(), stderr.String())
+				continue
+			}
+			if stderr.Len() != 0 {
+				t.Errorf("convo-relay control %s stderr = %q", argument, stderr.String())
+			}
+			for _, want := range []string{"usage: convo-relay control", "steer", "approve", "reject", "cancel"} {
+				if !strings.Contains(stdout.String(), want) {
+					t.Errorf("convo-relay control %s stdout missing %q:\n%s", argument, want, stdout.String())
+				}
 			}
 		}
 	})
@@ -647,6 +700,72 @@ auto_approval = "auto-safe"
 	if recipe["auto_approval"] != "auto-safe" || recipe["origin"] != nil {
 		t.Fatalf("ordinary recipe normalization = %#v", recipe)
 	}
+}
+
+func TestRecipesShowAcceptsTransientRecipeFiles(t *testing.T) {
+	ordinaryTOML := `
+[relay_recipes.show-transient]
+participants = ["codex-fast", "codex-deep"]
+facilitator = "codex-fast"
+reducer = "codex-deep"
+max_rounds = 1
+max_depth = 1
+auto_approval = "auto-safe"
+`
+	recipePath := filepath.Join(t.TempDir(), "recipes.toml")
+	if err := os.WriteFile(recipePath, []byte(ordinaryTOML), 0o644); err != nil {
+		t.Fatalf("write transient recipe file: %v", err)
+	}
+	settingsPath := filepath.Join(t.TempDir(), "missing.toml")
+
+	// Place --recipe-file before the positional recipe id to ensure flag parsing
+	// does not swallow the recipe id.
+	output := captureStdout(t, func() {
+		runRecipesShow([]string{
+			"--settings", settingsPath,
+			"--recipe-file", recipePath,
+			"--json",
+			"show-transient",
+		})
+	})
+	record := decodeJSONObject(t, output)
+	if record["id"] != "show-transient" || record["source"] != "transient" {
+		t.Fatalf("recipes show transient record = %#v", record)
+	}
+	if stringValue(record["source_digest"]) == "" || stringValue(record["recipe_digest"]) == "" {
+		t.Fatalf("recipes show transient missing digest pair: %#v", record)
+	}
+
+	generatedTOML := `
+[relay_recipes.show-generated]
+participants = ["codex-fast", "codex-deep"]
+facilitator = "codex-fast"
+reducer = "codex-deep"
+max_rounds = 1
+max_depth = 1
+auto_approval = "auto-safe"
+`
+	withStdin(t, generatedTOML, func() {
+		genOutput := captureStdout(t, func() {
+			runRecipesShow([]string{
+				"--settings", settingsPath,
+				"--generated-recipe-file", "-",
+				"--json",
+				"show-generated",
+			})
+		})
+		genRecord := decodeJSONObject(t, genOutput)
+		if genRecord["id"] != "show-generated" || genRecord["source"] != "transient" {
+			t.Fatalf("recipes show generated record = %#v", genRecord)
+		}
+		if stringValue(genRecord["source_digest"]) == "" || stringValue(genRecord["recipe_digest"]) == "" {
+			t.Fatalf("recipes show generated missing digest pair: %#v", genRecord)
+		}
+		declared, _ := genRecord["declared"].(map[string]any)
+		if declared["origin"] != "generated" || declared["auto_approval"] != "never" {
+			t.Fatalf("recipes show generated normalization = %#v", declared)
+		}
+	})
 }
 
 func TestRecipeRunStructuralOverridesUseOnlyVisitedFlags(t *testing.T) {

@@ -80,7 +80,7 @@ Normalized recipe digests: <recipe-id=sha256:... when available>
 Ready to launch?
 ````
 
-Use `Recipe sources: none` and omit the `Generated/transient recipe preview` block when no transient or generated recipe source is part of the planned invocation. When any `--recipe-file` or `--generated-recipe-file` source is planned, list every source and disclose the full TOML for each source exactly as it will be passed to the CLI, followed by its source digest, recipe IDs, and normalized recipe digests when available. This disclosure is a skill/operator trust boundary: CLI ingestion still validates recipes, but the operator must see the exact transient or generated source being launched before approval.
+Use `Recipe sources: none` and omit the `Generated/transient recipe preview` block when no transient or generated recipe source is part of the planned invocation. When any `--recipe-file` or `--generated-recipe-file` source is planned, list every source and disclose the full TOML for each source exactly as it will be passed to the CLI, followed by its source digest, recipe IDs, and normalized recipe digests when available. You can inspect transient or generated recipes before launch with `convo-relay recipes show <recipe-id> --recipe-file <path>` or `--generated-recipe-file <path>` (repeatable; `-` reads from stdin). This disclosure is a skill/operator trust boundary: CLI ingestion still validates recipes, but the operator must see the exact transient or generated source being launched before approval.
 
 **Wait for the user to approve, modify, or redirect before proceeding.**
 
@@ -189,17 +189,17 @@ If the user wants to continue a relay — saying things like "keep going with th
 convo-relay resume <session-id> "<optional new direction>" --verbose
 ```
 
-Resume inherits the mode, investigation policy, original context refs, runtime config snapshot, and agent pairing from the original session. The optional quoted prompt is injected as new direction for the next resumed turn. To continue a completed session, add `--rounds <N>` to grant up to N additional turns; `--quick` grants three additional participant turns. The relay may stop earlier if it converges. Without a new turn budget, a completed session has no work to resume. Resume rejects new `--context` and `--skill` files. This build does not apply `resume --max-rounds` or resume-time settings, mode, timeout, model, effort, facilitator, or backend-replacement overrides.
+Resume inherits the mode, investigation policy, original context refs, runtime config snapshot, and agent pairing from the original session. The optional quoted prompt is injected as new direction for the next resumed turn. To continue a completed session, add `--rounds <N>` to grant up to N additional turns; `--quick` grants three additional participant turns. The relay may stop earlier if it converges. Without a new turn budget, a completed session has no work to resume. Resume rejects new `--context` and `--skill` files. Passing `--max-rounds` or resume-time settings, mode, timeout, model, effort, facilitator, or backend-replacement override flags prints a stderr warning and is ignored; resumed sessions keep their recorded settings.
 
 Run `resume` in the foreground; do not add `--detach`. Wait on the foreground resume command if the tool provides a command-session handle. If the user asks for progress, inspect `show <session-id> --json` and summarize the current transcript and status.
 
-`control steer` queues direction only when the session is not running, and applies it at the next resume. If a relay is running, interrupt its process first, then queue the direction. To continue a completed session with a direction, use `convo-relay resume <session-id> "<direction>" --rounds <N>`:
+`control steer` queues direction only when the session is not running, and applies it at the next resume. If a relay is running, cancel it first, then queue the direction. To continue a completed session with a direction, use `convo-relay resume <session-id> "<direction>" --rounds <N>`:
 
 ```bash
 convo-relay control steer <session-id> "<new direction>"
 ```
 
-If the user asks to stop a running relay, tell them to send `SIGINT` to its owning process. `convo-relay control cancel <session-id>` checks whether that process is still active and tells them when direct interruption is required; it does not send a signal itself. After it is interrupted, use `resume` to continue its remaining work.
+If the user asks to stop a running relay, run `convo-relay control cancel <session-id>`. It checks the writer lock and verifies that the recorded owner PID is live with a matching process start token before sending `SIGINT`; if the recorded owner is missing, dead, or mismatched, it reports a stale owner and does not signal. Run `convo-relay control --help` (or `-h`) to list the `control` subcommands (`steer`, `approve`, `reject`, `cancel`). After the relay is interrupted, use `resume` to continue its remaining work.
 
 ## Error handling
 

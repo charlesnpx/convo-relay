@@ -3,8 +3,8 @@ BINDIR ?= $(PREFIX)/bin
 DATADIR ?= $(PREFIX)/share/convo-relay
 DIST_DIR ?= dist/convo-relay
 BINARY := bin/convo-relay
-VERSION ?= $(shell git describe --tags --exact-match 2>/dev/null || echo 1.0.0-dev)
-LDFLAGS ?= -X main.cliVersion=$(VERSION)
+VERSION ?= $(patsubst v%,%,$(shell git describe --tags --exact-match 2>/dev/null || echo 1.0.0-dev))
+LDFLAGS ?= -X main.cliVersion=$(patsubst v%,%,$(VERSION))
 
 CROSS_TARGETS ?= darwin/arm64 windows/amd64
 
